@@ -7,6 +7,7 @@ import io
 import re
 import json
 import time
+import threading
 import hmac
 import hashlib
 import secrets
@@ -739,15 +740,65 @@ def normalize_location(value):
 
 
 
-def _open_meteo_get(url: str, params: dict, timeout=(15, 20)):
-    """Perform a GET request to Open-Meteo with retries and safe connect timeout."""
+GEOCODE_CACHE_TTL_SECONDS = 86400.0  # 24 hours for taluka/district coordinates
+WEATHER_CACHE_TTL_SECONDS = 600.0    # 10 minutes for live weather conditions
+_WEATHER_CACHE_LOCK = threading.Lock()
+_GEOCODE_CACHE: Dict[tuple, tuple] = {}
+_WEATHER_CACHE: Dict[tuple, tuple] = {}
+
+
+def _location_cache_key(taluka: Any, district: Any, state: Any) -> tuple:
+    """Return a normalized in-memory cache key for a location."""
+    return (
+        str(taluka or "").strip().lower(),
+        str(district or "").strip().lower(),
+        str(state or "").strip().lower(),
+    )
+
+
+def _get_cached_entry(cache: Dict[tuple, tuple], key: tuple) -> Optional[dict]:
+    """Return a shallow copy of a non-expired cache entry, or None."""
+    now = time.monotonic()
+    with _WEATHER_CACHE_LOCK:
+        entry = cache.get(key)
+        if not entry:
+            return None
+        expires_at, value = entry
+        if now >= expires_at:
+            cache.pop(key, None)
+            return None
+        return dict(value)
+
+
+def _set_cached_entry(
+    cache: Dict[tuple, tuple],
+    key: tuple,
+    value: dict,
+    ttl_seconds: float,
+) -> None:
+    """Store a shallow copy of a cache entry with an explicit TTL."""
+    expires_at = time.monotonic() + ttl_seconds
+    with _WEATHER_CACHE_LOCK:
+        cache[key] = (expires_at, dict(value))
+
+
+def _clear_weather_caches() -> None:
+    """Clear in-memory geocoding and weather caches (used by tests)."""
+    with _WEATHER_CACHE_LOCK:
+        _GEOCODE_CACHE.clear()
+        _WEATHER_CACHE.clear()
+
+
+def _open_meteo_get(url: str, params: dict, timeout=(6, 10)):
+    """Perform a GET request to Open-Meteo with bounded retries and no Retry-After sleeps."""
     retry = Retry(
-        total=2,
-        connect=2,
-        read=1,
-        backoff_factor=0.5,
-        status_forcelist=(429, 500, 502, 503, 504),
+        total=1,
+        connect=1,
+        read=0,
+        backoff_factor=0.3,
+        status_forcelist=(500, 502, 503, 504),
         allowed_methods=("GET",),
+        respect_retry_after_header=False,
     )
     adapter = HTTPAdapter(max_retries=retry)
     with requests.Session() as session:
@@ -759,7 +810,7 @@ def _open_meteo_get(url: str, params: dict, timeout=(15, 20)):
 
 
 def _raise_weather_http_error(exc: Exception, service_name: str = "Weather"):
-    """Convert network, DNS, timeout, or JSON errors into clear HTTP responses."""
+    """Convert network, DNS, timeout, rate-limit, or JSON errors into clear HTTP responses."""
     if isinstance(exc, requests.Timeout):
         raise HTTPException(
             status_code=504,
@@ -768,6 +819,17 @@ def _raise_weather_http_error(exc: Exception, service_name: str = "Weather"):
                 "Please check your internet connection and try again."
             ),
         ) from exc
+
+    if isinstance(exc, requests.HTTPError):
+        status = exc.response.status_code if exc.response is not None else None
+        if status == 429:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"{service_name} service is temporarily busy (rate limited). "
+                    "Please try again shortly."
+                ),
+            ) from exc
 
     if isinstance(exc, requests.ConnectionError):
         err_text = str(exc).lower()
@@ -805,6 +867,12 @@ def geocode_taluka(taluka, district, state="Maharashtra"):
             detail="Taluka and district are required."
         )
 
+    cache_key = _location_cache_key(taluka, district, state)
+    cached_place = _get_cached_entry(_GEOCODE_CACHE, cache_key)
+    if cached_place is not None:
+        logger.info("Geocode cache hit (TTL=%ss)", int(GEOCODE_CACHE_TTL_SECONDS))
+        return cached_place
+
     # First try searching the taluka with district and state.
     search_names = [
         f"{taluka}, {district}, {state}, India",
@@ -825,7 +893,7 @@ def geocode_taluka(taluka, district, state="Maharashtra"):
                     "language": "en",
                     "format": "json",
                 },
-                timeout=(15, 20),
+                timeout=(6, 10),
             )
             had_success_response = True
             results = payload.get("results", [])
@@ -838,15 +906,31 @@ def geocode_taluka(taluka, district, state="Maharashtra"):
                     place.get("latitude") is not None
                     and place.get("longitude") is not None
                 ):
-                    print("Weather location found:", place)
-                    return place
+                    _set_cached_entry(
+                        _GEOCODE_CACHE,
+                        cache_key,
+                        place,
+                        GEOCODE_CACHE_TTL_SECONDS,
+                    )
+                    logger.info(
+                        "Geocode live lookup succeeded (lat=%s, lon=%s)",
+                        place.get("latitude"),
+                        place.get("longitude"),
+                    )
+                    return dict(place)
 
         except (requests.RequestException, ValueError) as exc:
             last_network_exc = exc
             logger.warning(
-                "Geocoding attempt failed for %s: %s",
-                search_name, exc
+                "Geocoding attempt failed: %s",
+                type(exc).__name__,
             )
+            if (
+                isinstance(exc, requests.HTTPError)
+                and exc.response is not None
+                and exc.response.status_code == 429
+            ):
+                break
 
     if not had_success_response and last_network_exc is not None:
         _raise_weather_http_error(last_network_exc, "Location")
@@ -860,6 +944,21 @@ def geocode_taluka(taluka, district, state="Maharashtra"):
     )
 
 def get_live_weather(taluka, district, state="Maharashtra"):
+    if not taluka or not district:
+        raise HTTPException(
+            status_code=422,
+            detail="Taluka and district are required."
+        )
+
+    cache_key = _location_cache_key(taluka, district, state)
+    cached_weather = _get_cached_entry(_WEATHER_CACHE, cache_key)
+    if cached_weather is not None:
+        logger.info("Weather cache hit (TTL=%ss)", int(WEATHER_CACHE_TTL_SECONDS))
+        cached_weather["location"] = taluka
+        cached_weather["district"] = district
+        cached_weather["state"] = state
+        return cached_weather
+
     place = geocode_taluka(taluka, district, state)
     latitude = place["latitude"]
     longitude = place["longitude"]
@@ -878,7 +977,7 @@ def get_live_weather(taluka, district, state="Maharashtra"):
                 ),
                 "timezone": "auto"
             },
-            timeout=(15, 20),
+            timeout=(6, 10),
         )
         current = data.get("current", {})
     except (requests.RequestException, ValueError) as exc:
@@ -914,7 +1013,7 @@ def get_live_weather(taluka, district, state="Maharashtra"):
         96: "Thunderstorm with hail",
         99: "Thunderstorm with heavy hail"
     }
-    return {
+    weather_result = {
         "location": taluka,
         "district": district,
         "state": state,
@@ -931,6 +1030,13 @@ def get_live_weather(taluka, district, state="Maharashtra"):
         "weather_time": current.get("time"),
         "timezone": data.get("timezone")
     }
+    _set_cached_entry(
+        _WEATHER_CACHE,
+        cache_key,
+        weather_result,
+        WEATHER_CACHE_TTL_SECONDS,
+    )
+    return weather_result
 # def get_live_weather(village, taluka, district, state):
 #     place = geocode_village(
 #         village, taluka, district, state
@@ -1857,6 +1963,7 @@ def recommend_crop(data: CropInput):
 
 @app.post("/recommend-for-farmer")
 def recommend_for_farmer(data: RecommendationRequest):
+    logger.info("Recommendation step 1/5: fetching farm details and verified soil report")
     # 1. Get the farmer's latest farm details and soil report
     farm, soil = get_latest_farm_and_soil(data.userId)
 
@@ -1941,6 +2048,7 @@ def recommend_for_farmer(data: RecommendationRequest):
 
     try:
         # 6. Get live weather using the saved taluka and district
+        logger.info("Recommendation step 2/5: soil values validated; fetching live weather")
         weather = get_live_weather(
             taluka=farm.get("taluka"),
             district=farm.get("district"),
@@ -1997,23 +2105,20 @@ def recommend_for_farmer(data: RecommendationRequest):
         if nitrogen is not None:
             model_values["N"] = nitrogen
 
-        # 9. Debug information
-        print("\n===== CROP RECOMMENDATION DEBUG =====")
-        print("User ID:", data.userId)
-        print("Farm location:", location)
-        print("Verified soil values:", {
-            "N": nitrogen,
-            "P": phosphorus,
-            "K": potassium,
-            "pH": ph_value
-        })
-        print("Weather received:", weather)
-        print("Model input:", model_values)
+        # 9. Non-sensitive stage logging (no userId, location PII, or secrets)
+        logger.info(
+            "Recommendation step 3/5: weather received (temp=%s, humidity=%s, rainfall=%s)",
+            temperature,
+            humidity,
+            rainfall,
+        )
+        logger.info(
+            "Recommendation step 4/5: running Random Forest prediction (has_N=%s)",
+            nitrogen is not None,
+        )
 
         # 10. Generate crop recommendations
         recommendations = generate_top_crops(model_values)
-
-        print("Predicted crops:", recommendations)
 
         if not recommendations:
             raise HTTPException(
@@ -2021,7 +2126,10 @@ def recommend_for_farmer(data: RecommendationRequest):
                 detail="The model could not generate crop recommendations."
             )
 
-        print("====================================\n")
+        logger.info(
+            "Recommendation step 5/5: generated %d crop recommendations; saving history",
+            len(recommendations),
+        )
 
         # 11. Identify which model input version was used
         model_used = (
@@ -2048,6 +2156,7 @@ def recommend_for_farmer(data: RecommendationRequest):
 
         try:
             result = db.recommendation_history.insert_one(history)
+            logger.info("Recommendation completed: history saved successfully")
 
         except PyMongoError as exc:
             logger.exception(

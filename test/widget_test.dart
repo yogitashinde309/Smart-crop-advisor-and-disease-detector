@@ -18,6 +18,7 @@ import 'package:smart_crop_advisor/screens/disease_detection_screen.dart';
 import 'package:smart_crop_advisor/screens/disease_result_screen.dart';
 import 'package:smart_crop_advisor/screens/home_screen.dart';
 import 'package:smart_crop_advisor/screens/login_screen.dart';
+import 'package:smart_crop_advisor/screens/recommendation_screen.dart';
 import 'package:smart_crop_advisor/screens/register_screen.dart';
 import 'package:smart_crop_advisor/screens/soil_report_screen.dart';
 import 'package:smart_crop_advisor/screens/splash_screen.dart';
@@ -1101,6 +1102,139 @@ void main() {
         expect(
           find.text(
             'मातीच्या अहवालाचे विश्लेषण करता आले नाही. कृपया अधिक स्पष्ट फोटो अपलोड करा.',
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'RecommendationScreen renders recommendations and localizes timeout, network, and backend errors',
+      (WidgetTester tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final lang = LanguageManager();
+        String? capturedUserId;
+
+        Map<String, dynamic> successPayload() => {
+          'success': true,
+          'modelUsed': 'without_N',
+          'farmDetails': {
+            'location': 'Chalisgaon, Jalgaon',
+            'previousCrop': 'Cotton',
+            'landArea': 2.5,
+            'waterAvailability': 'Medium',
+            'budget': 50000,
+            'farmingSeason': 'Kharif',
+          },
+          'soilReport': {'N': null, 'P': 50, 'K': 120, 'pH': 6.8},
+          'weather': {
+            'temperature': 26.5,
+            'humidity': 54,
+            'rainfall': 0.0,
+            'description': 'Clear sky',
+          },
+          'recommendations': [
+            {'crop': 'Chickpea', 'confidence': 88.5},
+          ],
+        };
+
+        // 1. Timeout in English, then retry succeeds on "Try Again"
+        int callCount = 0;
+        final timeoutThenSuccessClient = MockClient((request) async {
+          callCount++;
+          capturedUserId =
+              (jsonDecode(request.body) as Map<String, dynamic>)['userId']
+                  as String?;
+          if (callCount == 1) {
+            throw TimeoutException('Future not completed');
+          }
+          return http.Response(jsonEncode(successPayload()), 200);
+        });
+
+        Future<void> pumpRecommendation(
+          WidgetTester tester,
+          http.Client client,
+        ) async {
+          await tester.pumpWidget(
+            LanguageScope(
+              languageManager: lang,
+              child: MaterialApp(
+                home: RecommendationScreen(
+                  languageManager: lang,
+                  userId: ' farmer_123 ',
+                  httpClient: client,
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        await pumpRecommendation(tester, timeoutThenSuccessClient);
+
+        expect(capturedUserId, 'farmer_123');
+        expect(
+          find.textContaining('Recommendation request timed out.'),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text('Try Again'));
+        await tester.pumpAndSettle();
+        expect(find.text('Chickpea'), findsOneWidget);
+
+        // 2. Timeout in Marathi
+        lang.setMarathi(true);
+        final timeoutMrClient = MockClient((request) async {
+          throw TimeoutException('Future not completed');
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await pumpRecommendation(tester, timeoutMrClient);
+        expect(
+          find.textContaining('पीक शिफारशीची वेळ संपली.'),
+          findsOneWidget,
+        );
+
+        // 3. SocketException in Marathi
+        final socketErrClient = MockClient((request) async {
+          throw const SocketException('No route to host');
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await pumpRecommendation(tester, socketErrClient);
+        expect(
+          find.text(
+            'पीक शिफारसीसाठी सर्व्हरशी संपर्क होऊ शकला नाही. कृपया पुन्हा प्रयत्न करा.',
+          ),
+          findsOneWidget,
+        );
+
+        // 4. Backend 503 Weather rate-limit localized in Marathi
+        final rateLimitClient = MockClient((request) async {
+          return http.Response(
+            '{"detail":"Weather service is temporarily busy (rate limited). Please try again shortly."}',
+            503,
+          );
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await pumpRecommendation(tester, rateLimitClient);
+        expect(
+          find.text(
+            'हवामान सेवा सध्या व्यस्त आहे. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा.',
+          ),
+          findsOneWidget,
+        );
+
+        // 5. Backend 422 unverified soil error localized in Marathi
+        final unverifiedSoilClient = MockClient((request) async {
+          return http.Response(
+            '{"detail":"Please verify and save soil values before recommendation."}',
+            422,
+          );
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await pumpRecommendation(tester, unverifiedSoilClient);
+        expect(
+          find.text(
+            'शिफारसीपूर्वी कृपया मातीच्या मूल्यांची तपासणी करून ती जतन करा.',
           ),
           findsOneWidget,
         );

@@ -1,10 +1,11 @@
-import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../config/api_config.dart';
 import '../language_manager.dart';
+import '../services/api_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_button.dart';
 import '../widgets/crop_card.dart';
@@ -17,11 +18,13 @@ import 'why_this_crop_screen.dart';
 class RecommendationScreen extends StatefulWidget {
   final LanguageManager languageManager;
   final String userId;
+  final http.Client? httpClient;
 
   const RecommendationScreen({
     super.key,
     required this.languageManager,
     required this.userId,
+    this.httpClient,
   });
 
   @override
@@ -49,27 +52,18 @@ class _RecommendationScreenState extends State<RecommendationScreen> {
     });
 
     try {
-      final response = await http
-          .post(
-            ApiConfig.uri('/recommend-for-farmer'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'userId': widget.userId}),
-          )
-          .timeout(const Duration(seconds: 45));
+      final response = await ApiClient.postJson(
+        ApiConfig.uri('/recommend-for-farmer'),
+        {'userId': widget.userId.trim()},
+        timeout: const Duration(seconds: 75),
+        client: widget.httpClient,
+      );
 
-      final decoded = jsonDecode(response.body);
-
-      if (decoded is! Map<String, dynamic>) {
-        throw FormatException(
-          lang.getText(
-            'Unexpected server response.',
-            'सर्व्हरकडून अनपेक्षित प्रतिसाद मिळाला.',
-          ),
-        );
-      }
+      final decoded = ApiClient.tryDecodeJsonMap(response.body);
 
       if (response.statusCode >= 200 &&
           response.statusCode < 300 &&
+          decoded != null &&
           decoded['success'] == true) {
         if (!mounted) return;
 
@@ -78,20 +72,49 @@ class _RecommendationScreenState extends State<RecommendationScreen> {
           isLoading = false;
         });
       } else {
-        throw Exception(
-          decoded['detail'] ??
-              decoded['message'] ??
-              lang.getText(
-                'Could not generate recommendations.',
-                'पीक शिफारस तयार करता आली नाही.',
-              ),
-        );
+        if (!mounted) return;
+
+        final message = (response.statusCode >= 200 &&
+                response.statusCode < 300 &&
+                decoded == null)
+            ? lang.getText(
+                'Unexpected server response.',
+                'सर्व्हरकडून अनपेक्षित प्रतिसाद मिळाला.',
+              )
+            : ApiClient.extractErrorMessage(
+                response,
+                lang,
+                fallbackEn: 'Could not generate recommendations.',
+                fallbackMr: 'पीक शिफारस तयार करता आली नाही.',
+              );
+
+        setState(() {
+          errorMessage = message;
+          isLoading = false;
+        });
       }
+    } on TimeoutException {
+      if (!mounted) return;
+
+      setState(() {
+        errorMessage = lang.getText(
+          'Recommendation request timed out. Please check your internet connection and try again.',
+          'पीक शिफारशीची वेळ संपली. कृपया इंटरनेट कनेक्शन तपासून पुन्हा प्रयत्न करा.',
+        );
+        isLoading = false;
+      });
     } catch (e) {
       if (!mounted) return;
 
       setState(() {
-        errorMessage = e.toString().replaceFirst('Exception: ', '');
+        errorMessage = ApiClient.formatException(
+          e,
+          lang,
+          fallbackEn:
+              'Could not connect to server for recommendations. Please try again.',
+          fallbackMr:
+              'पीक शिफारसीसाठी सर्व्हरशी संपर्क होऊ शकला नाही. कृपया पुन्हा प्रयत्न करा.',
+        );
         isLoading = false;
       });
     }

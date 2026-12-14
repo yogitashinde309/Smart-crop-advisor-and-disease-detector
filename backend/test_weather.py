@@ -35,6 +35,12 @@ class FakeDb:
 
 
 class WeatherAndRecommendationTests(unittest.TestCase):
+    def setUp(self):
+        main._clear_weather_caches()
+
+    def tearDown(self):
+        main._clear_weather_caches()
+
     def test_get_live_weather_returns_parsed_weather_on_success(self):
         geocode_payload = {
             "results": [
@@ -214,6 +220,190 @@ class WeatherAndRecommendationTests(unittest.TestCase):
         self.assertEqual(res["weather"]["temperature"], 24.3)
         self.assertTrue(len(res["recommendations"]) >= 1)
         self.assertEqual(len(fake_db.recommendation_history.docs), 1)
+
+    def test_open_meteo_get_bounds_timeout_and_disables_retry_after_sleep(self):
+        captured = {}
+
+        class DummyResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"ok": True}
+
+        class DummySession:
+            def __init__(self):
+                self.adapters = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def mount(self, prefix, adapter):
+                self.adapters[prefix] = adapter
+
+            def get(self, url, params=None, timeout=None):
+                captured["timeout"] = timeout
+                captured["adapter"] = self.adapters["https://"]
+                return DummyResponse()
+
+        with patch.object(main.requests, "Session", return_value=DummySession()):
+            data = main._open_meteo_get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={"latitude": 20.46, "longitude": 75.01},
+            )
+
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(captured["timeout"], (6, 10))
+        retry = captured["adapter"].max_retries
+        self.assertFalse(retry.respect_retry_after_header)
+        self.assertNotIn(429, retry.status_forcelist)
+        self.assertEqual(retry.total, 1)
+
+    def test_rate_limit_429_returns_503_without_fabricating_weather(self):
+        resp = requests.Response()
+        resp.status_code = 429
+        rate_err = requests.HTTPError("429 Too Many Requests", response=resp)
+
+        with patch.object(
+            main, "_open_meteo_get", side_effect=rate_err
+        ) as mock_get:
+            with self.assertRaises(HTTPException) as ctx:
+                main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIn("rate limited", ctx.exception.detail.lower())
+        # Should stop after the first 429 without cascading through all fallback search names.
+        self.assertEqual(mock_get.call_count, 1)
+
+    def test_geocode_and_weather_cache_hits_and_ttl_expiry(self):
+        geocode_payload = {
+            "results": [
+                {
+                    "name": "Chalisgaon",
+                    "country_code": "IN",
+                    "admin1": "Maharashtra",
+                    "latitude": 20.4638,
+                    "longitude": 75.0158,
+                }
+            ]
+        }
+        forecast_payload = {
+            "timezone": "Asia/Kolkata",
+            "current": {
+                "temperature_2m": 28.0,
+                "relative_humidity_2m": 45,
+                "precipitation": 0.0,
+                "weather_code": 0,
+                "wind_speed_10m": 5.0,
+                "time": "2026-12-14T12:00",
+            },
+        }
+        updated_forecast_payload = {
+            "timezone": "Asia/Kolkata",
+            "current": {
+                "temperature_2m": 31.5,
+                "relative_humidity_2m": 40,
+                "precipitation": 1.2,
+                "weather_code": 2,
+                "wind_speed_10m": 7.0,
+                "time": "2026-12-14T12:15",
+            },
+        }
+        now = [1000.0]
+
+        def fake_monotonic():
+            return now[0]
+
+        with patch.object(
+            main.time, "monotonic", side_effect=fake_monotonic
+        ), patch.object(
+            main,
+            "_open_meteo_get",
+            side_effect=[
+                geocode_payload,
+                forecast_payload,
+                updated_forecast_payload,
+            ],
+        ) as mock_get:
+            first = main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
+            second = main.get_live_weather("chalisgaon", "jalgaon", "maharashtra")
+
+            self.assertEqual(first["temperature"], 28.0)
+            self.assertEqual(second["temperature"], 28.0)
+            self.assertEqual(second["location"], "chalisgaon")
+            self.assertEqual(mock_get.call_count, 2)
+
+            # Advance past WEATHER_CACHE_TTL_SECONDS (600s), still inside GEOCODE_CACHE_TTL_SECONDS.
+            now[0] += main.WEATHER_CACHE_TTL_SECONDS + 5.0
+            third = main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
+
+            self.assertEqual(third["temperature"], 31.5)
+            self.assertEqual(mock_get.call_count, 3)
+
+            # Once weather cache expires again and Open-Meteo times out, raise 504 (no stale/fake values).
+            now[0] += main.WEATHER_CACHE_TTL_SECONDS + 5.0
+            mock_get.side_effect = requests.Timeout("timed out")
+            with self.assertRaises(HTTPException) as ctx:
+                main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
+
+            self.assertEqual(ctx.exception.status_code, 504)
+
+    def test_recommend_for_farmer_logs_non_pii_stages_only(self):
+        farmer_id = str(ObjectId())
+        farm_doc = {
+            "location": "Private Village Farm, Chalisgaon",
+            "taluka": "Chalisgaon",
+            "district": "Jalgaon",
+            "previousCrop": "Cotton",
+            "landArea": 2.5,
+            "waterAvailability": "Medium",
+            "budget": 50000,
+            "farmingSeason": "Kharif",
+        }
+        soil_doc = {
+            "valuesVerified": True,
+            "nitrogen": 40.0,
+            "phosphorus": 56.0,
+            "potassium": 157.0,
+            "soilPH": 6.6,
+        }
+        weather_doc = {
+            "location": "Chalisgaon",
+            "district": "Jalgaon",
+            "state": "Maharashtra",
+            "temperature": 24.3,
+            "humidity": 57.0,
+            "rainfall": 0.0,
+            "description": "Partly cloudy",
+            "wind_speed": 6.1,
+            "latitude": 20.4638,
+            "longitude": 75.0158,
+            "weather_time": "2026-12-14T12:00",
+            "timezone": "Asia/Kolkata",
+        }
+        fake_db = FakeDb()
+
+        with patch.object(
+            main, "get_latest_farm_and_soil", return_value=(farm_doc, soil_doc)
+        ), patch.object(
+            main, "get_live_weather", return_value=weather_doc
+        ), patch.object(
+            main, "db", fake_db
+        ), self.assertLogs(main.logger, level="INFO") as logs_ctx:
+            res = main.recommend_for_farmer(
+                main.RecommendationRequest(userId=farmer_id)
+            )
+
+        self.assertTrue(res["success"])
+        joined_logs = "\n".join(logs_ctx.output)
+        self.assertIn("step 1/5", joined_logs.lower())
+        self.assertIn("step 4/5", joined_logs.lower())
+        self.assertIn("step 5/5", joined_logs.lower())
+        self.assertNotIn(farmer_id, joined_logs)
+        self.assertNotIn("Private Village Farm", joined_logs)
 
 
 if __name__ == "__main__":

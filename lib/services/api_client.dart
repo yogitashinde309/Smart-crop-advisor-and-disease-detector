@@ -371,6 +371,60 @@ class ApiClient {
     if (lower.contains('invalid soil report id')) {
       return 'अहवालाचा ID चुकीचा आहे. कृपया अहवाल पुन्हा अपलोड करा.';
     }
+    if (lower.contains('farm details not found')) {
+      return 'शेताची माहिती आढळली नाही. कृपया आधी शेताची माहिती जतन करा.';
+    }
+    if (lower.contains('soil report not found')) {
+      return 'माती परीक्षण अहवाल आढळला नाही. कृपया आधी मातीचा अहवाल अपलोड करा.';
+    }
+    if (lower.contains('verify and save soil values before recommendation')) {
+      return 'शिफारसीपूर्वी कृपया मातीच्या मूल्यांची तपासणी करून ती जतन करा.';
+    }
+    if (lower.contains('missing required soil values')) {
+      return 'आवश्यक माती मूल्ये उपलब्ध नाहीत. कृपया मातीच्या अहवालातील मूल्ये तपासा.';
+    }
+    if (lower.contains('invalid soil values')) {
+      return 'मातीची मूल्ये अवैध आहेत. कृपया तपासून पुन्हा जतन करा.';
+    }
+    if (lower.contains('farm location is missing')) {
+      return 'शेताचे ठिकाण उपलब्ध नाही. कृपया शेताची माहिती अद्ययावत करा.';
+    }
+    if (lower.contains('taluka and district are required')) {
+      return 'तालुका आणि जिल्हा आवश्यक आहे.';
+    }
+    if (lower.contains('timed out while connecting to open-meteo')) {
+      return 'हवामान सेवेशी (Open-Meteo) कनेक्ट होताना वेळ संपला. कृपया इंटरनेट तपासून पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('temporarily busy (rate limited)')) {
+      return 'हवामान सेवा सध्या व्यस्त आहे. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('could not resolve open-meteo')) {
+      return 'हवामान सर्व्हरशी संपर्क होऊ शकला नाही. कृपया इंटरनेट तपासून पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('unable to connect to open-meteo')) {
+      return 'हवामान सेवेशी कनेक्ट होता आले नाही. कृपया इंटरनेट तपासून पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('returned an invalid response')) {
+      return 'हवामान सेवेकडून अवैध प्रतिसाद मिळाला. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('could not find this location')) {
+      return 'हे ठिकाण सापडले नाही. कृपया निवडलेला तालुका आणि जिल्हा तपासा.';
+    }
+    if (lower.contains('incomplete weather data') ||
+        lower.contains('weather data is incomplete') ||
+        lower.contains('received invalid humidity') ||
+        lower.contains('received invalid rainfall')) {
+      return 'हवामान माहिती अपूर्ण किंवा चुकीची मिळाली. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('could not save recommendation history')) {
+      return 'पीक शिफारस इतिहास जतन करता आला नाही. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('soil or weather data contains invalid values')) {
+      return 'माती किंवा हवामान डेटामध्ये अवैध मूल्ये आहेत.';
+    }
+    if (lower.contains('could not generate crop recommendations')) {
+      return 'पीक शिफारस तयार करता आली नाही. कृपया पुन्हा प्रयत्न करा.';
+    }
     return detail;
   }
 
