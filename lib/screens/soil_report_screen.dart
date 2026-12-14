@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -7,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../config/api_config.dart';
 import '../language_manager.dart';
+import '../services/api_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_button.dart';
 import '../widgets/crop_card.dart';
@@ -17,11 +17,15 @@ import 'recommendation_screen.dart';
 class SoilReportScreen extends StatefulWidget {
   final LanguageManager languageManager;
   final String userId;
+  final http.Client? httpClient;
+  final Future<PlatformFile?> Function()? onPickFile;
 
   const SoilReportScreen({
     super.key,
     required this.languageManager,
     required this.userId,
+    this.httpClient,
+    this.onPickFile,
   });
 
   @override
@@ -75,15 +79,20 @@ class _SoilReportScreenState extends State<SoilReportScreen> {
 
   Future<void> pickSoilReport() async {
     try {
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['png', 'jpg', 'jpeg', 'pdf'],
-        withData: true,
-      );
+      PlatformFile? file;
+      if (widget.onPickFile != null) {
+        file = await widget.onPickFile!();
+      } else {
+        final result = await FilePicker.platform.pickFiles(
+          type: FileType.custom,
+          allowedExtensions: ['png', 'jpg', 'jpeg', 'pdf'],
+          withData: true,
+        );
+        if (result == null || result.files.isEmpty) return;
+        file = result.files.first;
+      }
 
-      if (result == null || result.files.isEmpty || !mounted) return;
-
-      final file = result.files.first;
+      if (file == null || !mounted) return;
 
       if (file.bytes == null || file.bytes!.isEmpty) {
         setState(() {
@@ -141,85 +150,68 @@ class _SoilReportScreenState extends State<SoilReportScreen> {
     });
 
     try {
-      final uri = ApiConfig.uri('/upload-soil-report');
-
-      final request = http.MultipartRequest('POST', uri);
-      request.fields['userId'] = widget.userId;
-
-      request.files.add(
-        http.MultipartFile.fromBytes('file', file.bytes!, filename: file.name),
+      final response = await ApiClient.postMultipart(
+        ApiConfig.uri('/upload-soil-report'),
+        fields: {'userId': widget.userId.trim()},
+        files: [
+          http.MultipartFile.fromBytes(
+            'file',
+            file.bytes!,
+            filename: file.name.trim().isNotEmpty ? file.name.trim() : 'soil_report.jpg',
+          ),
+        ],
+        timeout: const Duration(seconds: 180),
+        client: widget.httpClient,
       );
 
-      final streamed = await request.send().timeout(
-        const Duration(seconds: 120),
-        onTimeout: () {
-          throw TimeoutException(
-            tr(
-              'Upload timed out after 120 seconds. Check the backend terminal and OCR processing.',
-              'अपलोडची वेळ संपली. कृपया बॅकएंड सर्व्हर आणि OCR प्रक्रिया तपासा.',
-            ),
+      if (!mounted) return;
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        setState(() {
+          errorMessage = ApiClient.extractErrorMessage(
+            response,
+            widget.languageManager,
+            fallbackEn: 'Upload failed (HTTP ${response.statusCode}).',
+            fallbackMr: 'अपलोड अयशस्वी झाले (HTTP ${response.statusCode}).',
           );
-        },
-      );
+        });
+        return;
+      }
 
-      final response = await http.Response.fromStream(streamed).timeout(
-        const Duration(seconds: 30),
-        onTimeout: () {
-          throw TimeoutException(
-            tr(
-              'Timed out while reading the server response.',
-              'सर्व्हरचा प्रतिसाद वाचताना वेळ संपली.',
-            ),
-          );
-        },
-      );
-
-      dynamic decoded;
-      try {
-        decoded = jsonDecode(response.body);
-      } on FormatException {
-        throw Exception(
-          tr(
+      final decoded = ApiClient.tryDecodeJsonMap(response.body);
+      if (decoded == null) {
+        setState(() {
+          errorMessage = tr(
             'The server returned an invalid response. Please check the backend logs.',
             'सर्व्हरकडून चुकीचा प्रतिसाद मिळाला. कृपया बॅकएंड तपासा.',
-          ),
-        );
+          );
+        });
+        return;
       }
 
-      if (decoded is! Map<String, dynamic>) {
-        throw Exception(
-          tr(
-            'Invalid server response format.',
-            'सर्व्हर प्रतिसादाचे स्वरूप चुकीचे आहे.',
-          ),
-        );
-      }
-
-      if (response.statusCode < 200 ||
-          response.statusCode >= 300 ||
-          decoded['success'] != true) {
-        throw Exception(
-          decoded['detail']?.toString() ??
-              decoded['message']?.toString() ??
-              tr(
-                'Upload failed (HTTP ${response.statusCode}).',
-                'अपलोड अयशस्वी झाले (HTTP ${response.statusCode}).',
-              ),
-        );
+      if (decoded['success'] != true) {
+        setState(() {
+          errorMessage = ApiClient.extractErrorMessage(
+            response,
+            widget.languageManager,
+            fallbackEn: 'Soil report analysis failed. Please try again.',
+            fallbackMr: 'मातीच्या अहवालाचे विश्लेषण अयशस्वी झाले. कृपया पुन्हा प्रयत्न करा.',
+          );
+        });
+        return;
       }
 
       final result = decoded['soilData'];
 
       if (result is! Map) {
-        throw Exception(
-          tr(
+        setState(() {
+          errorMessage = tr(
             'Soil values were not returned by the server.',
             'सर्व्हरकडून मातीची मूल्ये मिळाली नाहीत.',
-          ),
-        );
+          );
+        });
+        return;
       }
-
-      if (!mounted) return;
 
       final parsedSoilData = Map<String, dynamic>.from(result);
 
@@ -237,19 +229,18 @@ class _SoilReportScreenState extends State<SoilReportScreen> {
           'विश्लेषण पूर्ण झाले. खालील मूल्ये तपासून योग्य करा.',
         );
       });
-    } on TimeoutException catch (e) {
+    } on TimeoutException {
       if (!mounted) return;
       setState(() {
-        errorMessage = e.message ??
-            tr(
-              'Request timed out. Check the backend terminal.',
-              'वेळ संपली. कृपया बॅकएंड तपासा.',
-            );
+        errorMessage = tr(
+          'Upload timed out. The server may be waking up or OCR took too long. Please try again.',
+          'अपलोडची वेळ संपली. सर्व्हर सुरू होत असावा किंवा OCR प्रक्रियेला जास्त वेळ लागला. कृपया पुन्हा प्रयत्न करा.',
+        );
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        errorMessage = e.toString().replaceFirst('Exception: ', '');
+        errorMessage = ApiClient.formatException(e, widget.languageManager);
       });
     } finally {
       if (mounted) {
@@ -314,42 +305,51 @@ class _SoilReportScreenState extends State<SoilReportScreen> {
     });
 
     try {
-      final response = await http
-          .post(
-            ApiConfig.uri('/correct-soil-values'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'userId': widget.userId,
-              'reportId': reportId,
-              'nitrogen': parseValue('N'),
-              'phosphorus': parseValue('P'),
-              'potassium': parseValue('K'),
-              'soilPH': parseValue('pH'),
-            }),
-          )
-          .timeout(const Duration(seconds: 30));
-
-      final decoded = jsonDecode(response.body);
-
-      if (decoded is! Map<String, dynamic> ||
-          response.statusCode < 200 ||
-          response.statusCode >= 300 ||
-          decoded['success'] != true) {
-        throw Exception(
-          decoded is Map
-              ? decoded['detail']?.toString() ??
-                  tr(
-                    'Could not save corrected values.',
-                    'दुरुस्त केलेली मूल्ये सेव्ह करता आली नाहीत.',
-                  )
-              : tr(
-                  'Invalid server response.',
-                  'सर्व्हरचा प्रतिसाद चुकीचा आहे.',
-                ),
-        );
-      }
+      final response = await ApiClient.postJson(
+        ApiConfig.uri('/correct-soil-values'),
+        {
+          'userId': widget.userId.trim(),
+          'reportId': reportId,
+          'nitrogen': parseValue('N'),
+          'phosphorus': parseValue('P'),
+          'potassium': parseValue('K'),
+          'soilPH': parseValue('pH'),
+        },
+        timeout: const Duration(seconds: 30),
+        client: widget.httpClient,
+      );
 
       if (!mounted) return false;
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        setState(() {
+          errorMessage = ApiClient.extractErrorMessage(
+            response,
+            widget.languageManager,
+            fallbackEn: 'Could not save corrected values.',
+            fallbackMr: 'दुरुस्त केलेली मूल्ये सेव्ह करता आली नाहीत.',
+          );
+        });
+        return false;
+      }
+
+      final decoded = ApiClient.tryDecodeJsonMap(response.body);
+      if (decoded == null || decoded['success'] != true) {
+        setState(() {
+          errorMessage = decoded == null
+              ? tr(
+                  'Invalid server response.',
+                  'सर्व्हरचा प्रतिसाद चुकीचा आहे.',
+                )
+              : ApiClient.extractErrorMessage(
+                  response,
+                  widget.languageManager,
+                  fallbackEn: 'Could not save corrected values.',
+                  fallbackMr: 'दुरुस्त केलेली मूल्ये सेव्ह करता आली नाहीत.',
+                );
+        });
+        return false;
+      }
 
       setState(() {
         soilData!['N'] = parseValue('N');
@@ -364,20 +364,22 @@ class _SoilReportScreenState extends State<SoilReportScreen> {
       });
 
       return true;
-    } on TimeoutException {
+    } on TimeoutException catch (e) {
       if (mounted) {
         setState(() {
-          errorMessage = tr(
-            'Saving timed out. Check the backend terminal.',
-            'सेव्ह करताना वेळ संपली. कृपया बॅकएंड तपासा.',
-          );
+          errorMessage = ApiClient.formatException(e, widget.languageManager);
         });
       }
       return false;
     } catch (e) {
       if (mounted) {
         setState(() {
-          errorMessage = e.toString().replaceFirst('Exception: ', '');
+          errorMessage = ApiClient.formatException(
+            e,
+            widget.languageManager,
+            fallbackEn: 'Could not save corrected values.',
+            fallbackMr: 'दुरुस्त केलेली मूल्ये सेव्ह करता आली नाहीत.',
+          );
         });
       }
       return false;

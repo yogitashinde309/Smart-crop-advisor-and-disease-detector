@@ -341,6 +341,36 @@ class ApiClient {
     if (lower.contains('not authorized to access another user')) {
       return 'दुसऱ्या वापरकर्त्याची चॅट माहिती पाहण्याची परवानगी नाही.';
     }
+    if (lower.contains('upload a png, jpg, jpeg or pdf soil report')) {
+      return 'कृपया PNG, JPG, JPEG किंवा PDF मातीचा अहवाल अपलोड करा.';
+    }
+    if (lower.contains('the selected file is empty')) {
+      return 'निवडलेली फाइल रिकामी आहे. कृपया पुन्हा निवडा.';
+    }
+    if (lower.contains('pdf contains no pages')) {
+      return 'निवडलेल्या PDF मध्ये कोणतेही पान नाही.';
+    }
+    if (lower.contains('not a readable image or pdf')) {
+      return 'निवडलेली फाइल वाचता येत नाही. कृपया स्पष्ट फोटो किंवा PDF निवडा.';
+    }
+    if (lower.contains('tesseract ocr was not found')) {
+      return 'सर्व्हरवर OCR सेवा उपलब्ध नाही (Tesseract सापडले नाही).';
+    }
+    if (lower.contains('could not analyze this report')) {
+      return 'मातीच्या अहवालाचे विश्लेषण करता आले नाही. कृपया अधिक स्पष्ट फोटो अपलोड करा.';
+    }
+    if (lower.contains('database error while saving the soil report')) {
+      return 'मातीचा अहवाल डेटाबेसमध्ये सेव्ह करताना त्रुटी आली. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('error processing soil report')) {
+      return 'मातीच्या अहवालावर प्रक्रिया करताना सर्व्हर त्रुटी आली.';
+    }
+    if (lower.contains('soil report not found')) {
+      return 'मातीचा अहवाल सापडला नाही. कृपया पुन्हा अपलोड करा.';
+    }
+    if (lower.contains('invalid soil report id')) {
+      return 'अहवालाचा ID चुकीचा आहे. कृपया अहवाल पुन्हा अपलोड करा.';
+    }
     return detail;
   }
 

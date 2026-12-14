@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -18,6 +19,7 @@ import 'package:smart_crop_advisor/screens/disease_result_screen.dart';
 import 'package:smart_crop_advisor/screens/home_screen.dart';
 import 'package:smart_crop_advisor/screens/login_screen.dart';
 import 'package:smart_crop_advisor/screens/register_screen.dart';
+import 'package:smart_crop_advisor/screens/soil_report_screen.dart';
 import 'package:smart_crop_advisor/screens/splash_screen.dart';
 import 'package:smart_crop_advisor/services/api_client.dart';
 import 'package:smart_crop_advisor/services/app_preferences.dart';
@@ -976,6 +978,130 @@ void main() {
 
         expect(
           find.text('रोपाचा फोटो 10 MB पेक्षा लहान असावा.'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    Future<void> pumpAndTriggerSoilUpload(
+      WidgetTester tester,
+      LanguageManager lang,
+      http.Client client,
+    ) async {
+      await tester.pumpWidget(
+        LanguageScope(
+          languageManager: lang,
+          child: AnimatedBuilder(
+            animation: lang,
+            builder: (context, _) => MaterialApp(
+              theme: AppTheme.lightTheme,
+              home: SoilReportScreen(
+                languageManager: lang,
+                userId: 'farmer-soil-1',
+                httpClient: client,
+                onPickFile: () async => PlatformFile(
+                  name: 'soil_report.png',
+                  size: samplePngBytes.length,
+                  bytes: samplePngBytes,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(
+        find.text(lang.getText('Select Report', 'अहवाल निवडा')),
+      );
+      await tester.pumpAndSettle();
+
+      final analyzeBtn = find.widgetWithText(
+        AppPrimaryButton,
+        lang.getText('Upload and Analyze', 'अपलोड करून विश्लेषण करा'),
+      );
+      await tester.ensureVisible(analyzeBtn);
+      await tester.tap(analyzeBtn);
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets(
+      'SoilReportScreen parses N/P/K/pH on 200 OK and shows EN/MR timeout, network, and backend errors',
+      (WidgetTester tester) async {
+        final lang = LanguageManager();
+        addTearDown(lang.dispose);
+
+        // 1. Success response populates N, P, K, pH controllers cleanly
+        late String capturedPath;
+        late String capturedBody;
+        final okClient = MockClient((request) async {
+          capturedPath = request.url.path;
+          capturedBody = utf8.decode(request.bodyBytes, allowMalformed: true);
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'reportId': 'rep-123',
+              'userId': 'farmer-soil-1',
+              'soilData': {
+                'N': 32,
+                'P': 18,
+                'K': 210,
+                'pH': 6.8,
+              },
+            }),
+            200,
+          );
+        });
+        await pumpAndTriggerSoilUpload(tester, lang, okClient);
+        expect(capturedPath, '/upload-soil-report');
+        expect(capturedBody, contains('farmer-soil-1'));
+        expect(capturedBody, contains('soil_report.png'));
+        expect(
+          find.text('Analysis completed. Check and correct the values below.'),
+          findsOneWidget,
+        );
+        expect(find.text('32'), findsOneWidget);
+        expect(find.text('18'), findsOneWidget);
+        expect(find.text('210'), findsOneWidget);
+        expect(find.text('6.8'), findsOneWidget);
+
+        // 2. TimeoutException shows localized Marathi timeout guidance
+        lang.setMarathi(true);
+        final timeoutClient = MockClient((request) async {
+          throw TimeoutException('Timed out');
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await pumpAndTriggerSoilUpload(tester, lang, timeoutClient);
+        expect(
+          find.textContaining('अपलोडची वेळ संपली'),
+          findsOneWidget,
+        );
+
+        // 3. SocketException shows localized Marathi network failure message
+        final netClient = MockClient((request) async {
+          throw const SocketException('No internet');
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await pumpAndTriggerSoilUpload(tester, lang, netClient);
+        expect(
+          find.text(
+            'नेटवर्क कनेक्शन त्रुटी. कृपया इंटरनेट आणि बॅकएंड सर्व्हर तपासा.',
+          ),
+          findsOneWidget,
+        );
+
+        // 4. Backend 422 / 503 error detail localized cleanly
+        final serverErrClient = MockClient((request) async {
+          return http.Response(
+            '{"detail":"Could not analyze this report. Try a clearer image."}',
+            422,
+          );
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await pumpAndTriggerSoilUpload(tester, lang, serverErrClient);
+        expect(
+          find.text(
+            'मातीच्या अहवालाचे विश्लेषण करता आले नाही. कृपया अधिक स्पष्ट फोटो अपलोड करा.',
+          ),
           findsOneWidget,
         );
       },

@@ -30,6 +30,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pymongo import MongoClient
@@ -1092,28 +1093,17 @@ def extract_soil_report_values(image: Image.Image):
     image = ImageOps.exif_transpose(image).convert("L")
     image = ImageOps.autocontrast(image)
 
-    # Enlarge the report for OCR.
-    scale = max(2, min(4, 2400 // max(image.width, 1)))
-    image = image.resize(
-        (image.width * scale, image.height * scale),
-        Image.Resampling.LANCZOS,
-    )
-
-    # Keep OCR results separate. Do not mix lines from different PSM modes.
-    ocr_results = []
-
-    for psm in (6, 11, 12):
-        try:
-            text = pytesseract.image_to_string(
-                image, config=f"--oem 3 --psm {psm}"
-            )
-            if text.strip():
-                ocr_results.append((psm, text))
-        except pytesseract.TesseractError:
-            continue
-
-    if not ocr_results:
-        raise ValueError("No readable text found in the soil report.")
+    # Keep aspect ratio while bounding resolution: downscale oversized mobile
+    # photos instead of 2x-upscaling them, and upscale only low-res images.
+    max_dim = max(image.width, image.height)
+    if max_dim > 2200:
+        image.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
+    elif image.width < 1200:
+        scale = max(2, min(4, 2400 // max(image.width, 1)))
+        image = image.resize(
+            (image.width * scale, image.height * scale),
+            Image.Resampling.LANCZOS,
+        )
 
     def clean(text):
         return re.sub(r"\s+", " ", text).strip().lower()
@@ -1381,11 +1371,32 @@ def extract_soil_report_values(image: Image.Image):
 
         return None
 
-    # Prefer the clearest single OCR result. Never combine lines from
-    # different OCR modes, since that can attach values to the wrong labels.
+    # Keep OCR results separate and extract incrementally so we avoid
+    # redundant Tesseract passes once required soil values are already extracted.
     values = {key: None for key in patterns}
+    found_any_text = False
 
-    for psm, text in ocr_results:
+    for psm in (6, 11, 12):
+        # After PSM 6 + 11, skip PSM 12 if core nutrients (P, K, pH) are already found.
+        if (
+            psm == 12
+            and values["phosphorus"] is not None
+            and values["potassium"] is not None
+            and values["ph"] is not None
+        ):
+            break
+
+        try:
+            text = pytesseract.image_to_string(
+                image, config=f"--oem 3 --psm {psm}"
+            )
+        except pytesseract.TesseractError:
+            continue
+
+        if not text.strip():
+            continue
+
+        found_any_text = True
         lines = soil_section(text)
 
         print(f"\nSOIL REPORT OCR (PSM {psm}):")
@@ -1393,12 +1404,21 @@ def extract_soil_report_values(image: Image.Image):
             print(line)
 
         for key in values:
+            if values[key] is not None:
+                continue
             candidate = extract_from_lines(lines, key)
-
-            # Keep an already extracted value unless it is missing.
-            # This avoids overwriting values with later noisy OCR results.
-            if values[key] is None and candidate is not None:
+            if candidate is not None:
                 values[key] = candidate
+
+        # Stop immediately if N, P, K, and pH are all extracted cleanly.
+        if all(
+            values[k] is not None
+            for k in ("nitrogen", "phosphorus", "potassium", "ph")
+        ):
+            break
+
+    if not found_any_text:
+        raise ValueError("No readable text found in the soil report.")
 
     # Only accept plausible soil pH values.
     if values["ph"] is not None and not (3.0 <= values["ph"] <= 10.5):
@@ -1421,14 +1441,140 @@ def extract_soil_report_values(image: Image.Image):
     return values
 
 
+def _process_and_store_soil_report(
+    clean_user_id: str,
+    filename: str,
+    content_type: Optional[str],
+    extension: str,
+    file_bytes: bytes,
+) -> dict:
+    """Decode PDF/image, run OCR off the async event loop, and insert into MongoDB."""
+    get_farmer(clean_user_id)
+
+    actual_format = extension.lstrip(".").upper()
+
+    try:
+        if extension == ".pdf":
+            pdf = fitz.open(stream=file_bytes, filetype="pdf")
+            if pdf.page_count == 0:
+                pdf.close()
+                raise HTTPException(
+                    status_code=400,
+                    detail="The PDF contains no pages.",
+                )
+
+            # First page only, capping rendered dimension to keep OCR fast & RAM safe.
+            page = pdf.load_page(0)
+            max_pt = max(page.rect.width, page.rect.height, 1.0)
+            zoom = min(2.0, 2200.0 / max_pt)
+            pix = page.get_pixmap(
+                matrix=fitz.Matrix(zoom, zoom),
+                alpha=False,
+            )
+            image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("L")
+            pdf.close()
+        else:
+            with Image.open(io.BytesIO(file_bytes)) as img:
+                img.verify()
+
+            with Image.open(io.BytesIO(file_bytes)) as img:
+                actual_format = img.format or actual_format
+                if actual_format not in {"JPEG", "PNG"}:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid image format.",
+                    )
+                image = ImageOps.exif_transpose(img).convert("L")
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Soil report file could not be opened")
+        raise HTTPException(
+            status_code=400,
+            detail="The selected file is not a readable image or PDF.",
+        ) from exc
+
+    try:
+        if os.getenv("DEBUG_SAVE_OCR_INPUT", "false").strip().lower() == "true":
+            print("OCR INPUT IMAGE SIZE:", image.size)
+            print("OCR INPUT IMAGE MODE:", image.mode)
+            image.save(BASE_DIR / "ocr_input_debug.png")
+
+        soil_values = extract_soil_report_values(image)
+
+        print("DEBUG soil_values:", repr(soil_values))
+        print("DEBUG return type:", type(soil_values))
+    except pytesseract.TesseractNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Tesseract OCR was not found. Configure TESSERACT_CMD.",
+        ) from exc
+    except pytesseract.TesseractError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Could not analyze this report. Try a clearer image.",
+        ) from exc
+
+    soil_data = {
+        "userId": clean_user_id,
+        "fileName": filename,
+        "fileType": content_type,
+        "imageFormat": actual_format,
+        "nitrogen": soil_values.get("nitrogen"),
+        "phosphorus": soil_values.get("phosphorus"),
+        "potassium": soil_values.get("potassium"),
+        "soilPH": soil_values.get("ph"),
+        "bufferPH": soil_values.get("bufferPH"),
+        "calcium": soil_values.get("calcium"),
+        "magnesium": soil_values.get("magnesium"),
+        "sulfur": soil_values.get("sulfur"),
+        "boron": soil_values.get("boron"),
+        "copper": soil_values.get("copper"),
+        "iron": soil_values.get("iron"),
+        "manganese": soil_values.get("manganese"),
+        "zinc": soil_values.get("zinc"),
+        "sodium": soil_values.get("sodium"),
+        "organicMatter": soil_values.get("organicMatter"),
+        "solubleSalts": soil_values.get("solubleSalts"),
+        "valuesVerified": False,
+    }
+
+    result = db.soil_reports.insert_one(soil_data)
+
+    return {
+        "success": True,
+        "message": "Report analyzed. Verify values before recommendation.",
+        "fileName": filename,
+        "imageFormat": actual_format,
+        "reportId": str(result.inserted_id),
+        "userId": clean_user_id,
+        "soilData": {
+            "N": soil_values.get("nitrogen"),
+            "P": soil_values.get("phosphorus"),
+            "K": soil_values.get("potassium"),
+            "pH": soil_values.get("ph"),
+            "calcium": soil_values.get("calcium"),
+            "magnesium": soil_values.get("magnesium"),
+            "sulfur": soil_values.get("sulfur"),
+            "boron": soil_values.get("boron"),
+            "copper": soil_values.get("copper"),
+            "iron": soil_values.get("iron"),
+            "manganese": soil_values.get("manganese"),
+            "zinc": soil_values.get("zinc"),
+            "sodium": soil_values.get("sodium"),
+            "organicMatter": soil_values.get("organicMatter"),
+        },
+    }
+
+
 @app.post("/upload-soil-report")
 async def upload_soil_report(
     file: UploadFile = File(...),
     userId: str = Form(...),
 ):
     try:
-        get_farmer(userId)
-
+        clean_user_id = str(userId or "").strip()
         filename = os.path.basename(file.filename or "")
         extension = os.path.splitext(filename)[1].lower()
 
@@ -1445,122 +1591,14 @@ async def upload_soil_report(
                 detail="The selected file is empty.",
             )
 
-        actual_format = extension.lstrip(".").upper()
-
-        try:
-            if extension == ".pdf":
-                pdf = fitz.open(stream=file_bytes, filetype="pdf")
-                if pdf.page_count == 0:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="The PDF contains no pages.",
-                    )
-
-                # First page only in this basic implementation.
-                page = pdf.load_page(0)
-                pix = page.get_pixmap(
-                    matrix=fitz.Matrix(2, 2),
-                    alpha=False,
-                )
-                image = Image.open(
-                    io.BytesIO(pix.tobytes("png"))
-                ).convert("L")
-                pdf.close()
-
-            else:
-                with Image.open(io.BytesIO(file_bytes)) as img:
-                    img.verify()
-
-                with Image.open(io.BytesIO(file_bytes)) as img:
-                    actual_format = img.format or actual_format
-                    if actual_format not in {"JPEG", "PNG"}:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Invalid image format.",
-                        )
-                    image = ImageOps.exif_transpose(img).convert("L")
-
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Soil report file could not be opened")
-            raise HTTPException(
-                status_code=400,
-                detail="The selected file is not a readable image or PDF.",
-            ) from exc
-
-        try:
-            if os.getenv("DEBUG_SAVE_OCR_INPUT", "false").strip().lower() == "true":
-                print("OCR INPUT IMAGE SIZE:", image.size)
-                print("OCR INPUT IMAGE MODE:", image.mode)
-                image.save(BASE_DIR / "ocr_input_debug.png")
-
-            soil_values = extract_soil_report_values(image)
-
-            print("DEBUG soil_values:", repr(soil_values))
-            print("DEBUG return type:", type(soil_values))
-        except pytesseract.TesseractNotFoundError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail="Tesseract OCR was not found. Configure TESSERACT_CMD.",
-            ) from exc
-        except pytesseract.TesseractError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail="Could not analyze this report. Try a clearer image.",
-            ) from exc
-
-       
-        soil_data = {
-            "userId": userId,
-            "fileName": filename,
-            "fileType": file.content_type,
-            "imageFormat": actual_format,
-            "nitrogen": soil_values.get("nitrogen"),
-            "phosphorus": soil_values.get("phosphorus"),
-            "potassium": soil_values.get("potassium"),
-            "soilPH": soil_values.get("ph"),
-            "bufferPH": soil_values.get("bufferPH"),
-            "calcium": soil_values.get("calcium"),
-            "magnesium": soil_values.get("magnesium"),
-            "sulfur": soil_values.get("sulfur"),
-            "boron": soil_values.get("boron"),
-            "copper": soil_values.get("copper"),
-            "iron": soil_values.get("iron"),
-            "manganese": soil_values.get("manganese"),
-            "zinc": soil_values.get("zinc"),
-            "sodium": soil_values.get("sodium"),
-            "organicMatter": soil_values.get("organicMatter"),
-            "solubleSalts": soil_values.get("solubleSalts"),
-            "valuesVerified": False,
-        }
-
-        result = db.soil_reports.insert_one(soil_data)
-
-        return {
-            "success": True,
-            "message": "Report analyzed. Verify values before recommendation.",
-            "fileName": filename,
-            "imageFormat": actual_format,
-            "reportId": str(result.inserted_id),
-            "userId": userId,
-            "soilData": {
-                "N": soil_values.get("nitrogen"),
-                "P": soil_values.get("phosphorus"),
-                "K": soil_values.get("potassium"),
-                "pH": soil_values.get("ph"),
-                "calcium": soil_values.get("calcium"),
-                "magnesium": soil_values.get("magnesium"),
-                "sulfur": soil_values.get("sulfur"),
-                "boron": soil_values.get("boron"),
-                "copper": soil_values.get("copper"),
-                "iron": soil_values.get("iron"),
-                "manganese": soil_values.get("manganese"),
-                "zinc": soil_values.get("zinc"),
-                "sodium": soil_values.get("sodium"),
-                "organicMatter": soil_values.get("organicMatter"),
-            },
-        }
+        return await run_in_threadpool(
+            _process_and_store_soil_report,
+            clean_user_id,
+            filename,
+            file.content_type,
+            extension,
+            file_bytes,
+        )
 
     except HTTPException:
         raise
