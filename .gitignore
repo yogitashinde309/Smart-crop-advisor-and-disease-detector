@@ -1,0 +1,78 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+**/.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+build/
+**/build/
+/build/
+/coverage/
+
+# Python / Backend virtual environments, cache, and logs
+backend/venv/
+backend/disease_venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+backend/server_log.txt
+backend/ocr_debug*/
+backend/ocr_fullpage_debug/
+backend/*_debug.png
+backend/ph_cell_*.png
+backend/uploads/
+backend/dataset/
+backend/*_backup.*
+
+# Backups and temporary files
+backup_*.zip
+*.tmp
+*.temp
+*.bak
+Thumbs.db
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+
+# Environment secrets
+.env
+backend/.env
+**/.env

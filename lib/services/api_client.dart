@@ -1,0 +1,370 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+
+import '../language_manager.dart';
+
+/// Shared HTTP client with safe retries for idempotent GET requests and
+/// consistent bilingual error extraction across status codes.
+class ApiClient {
+  ApiClient._();
+
+  static const Set<int> _transientStatusCodes = {502, 503, 504};
+
+  /// Sends an idempotent GET request with limited retries on transient network
+  /// errors, timeouts, or 502/503/504 responses.
+  static Future<http.Response> get(
+    Uri uri, {
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 20),
+    int maxRetries = 2,
+    Duration initialBackoff = const Duration(milliseconds: 350),
+    http.Client? client,
+  }) async {
+    final activeClient = client ?? http.Client();
+    final ownsClient = client == null;
+
+    try {
+      for (var attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          final response = await activeClient
+              .get(uri, headers: headers)
+              .timeout(timeout);
+
+          if (_transientStatusCodes.contains(response.statusCode) &&
+              attempt < maxRetries) {
+            await Future<void>.delayed(initialBackoff * (attempt + 1));
+            continue;
+          }
+          return response;
+        } on TimeoutException {
+          if (attempt >= maxRetries) rethrow;
+        } on SocketException {
+          if (attempt >= maxRetries) rethrow;
+        } on http.ClientException {
+          if (attempt >= maxRetries) rethrow;
+        }
+
+        await Future<void>.delayed(initialBackoff * (attempt + 1));
+      }
+      throw StateError('Unreachable retry state');
+    } finally {
+      if (ownsClient) {
+        activeClient.close();
+      }
+    }
+  }
+
+  /// Sends a state-changing JSON POST request once without automatic retries.
+  static Future<http.Response> postJson(
+    Uri uri,
+    Map<String, dynamic> body, {
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 20),
+    http.Client? client,
+  }) async {
+    final activeClient = client ?? http.Client();
+    final ownsClient = client == null;
+
+    try {
+      final mergedHeaders = <String, String>{
+        'Content-Type': 'application/json',
+        ...?headers,
+      };
+      return await activeClient
+          .post(uri, headers: mergedHeaders, body: jsonEncode(body))
+          .timeout(timeout);
+    } finally {
+      if (ownsClient) {
+        activeClient.close();
+      }
+    }
+  }
+
+  /// Sends a state-changing multipart POST request once without automatic retries.
+  static Future<http.Response> postMultipart(
+    Uri uri, {
+    required List<http.MultipartFile> files,
+    Map<String, String>? fields,
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 120),
+    http.Client? client,
+  }) async {
+    final activeClient = client ?? http.Client();
+    final ownsClient = client == null;
+
+    try {
+      final request = http.MultipartRequest('POST', uri);
+      if (headers != null) {
+        request.headers.addAll(headers);
+      }
+      if (fields != null) {
+        request.fields.addAll(fields);
+      }
+      request.files.addAll(files);
+
+      final streamedResponse = await activeClient.send(request).timeout(timeout);
+      return await http.Response.fromStream(streamedResponse).timeout(timeout);
+    } finally {
+      if (ownsClient) {
+        activeClient.close();
+      }
+    }
+  }
+
+  /// Sends a DELETE request once without automatic retries.
+  static Future<http.Response> delete(
+    Uri uri, {
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 20),
+    http.Client? client,
+  }) async {
+    final activeClient = client ?? http.Client();
+    final ownsClient = client == null;
+
+    try {
+      return await activeClient.delete(uri, headers: headers).timeout(timeout);
+    } finally {
+      if (ownsClient) {
+        activeClient.close();
+      }
+    }
+  }
+
+  static Map<String, dynamic>? tryDecodeJsonMap(String body) {
+    if (body.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) {
+        return decoded;
+      }
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static String? extractBackendDetail(String body) {
+    final map = tryDecodeJsonMap(body);
+    if (map == null) return null;
+
+    final rawDetail = map['detail'] ?? map['message'] ?? map['error'];
+    if (rawDetail == null) return null;
+
+    if (rawDetail is List && rawDetail.isNotEmpty) {
+      final parts = rawDetail
+          .map((item) {
+            if (item is Map && item['msg'] != null) {
+              return item['msg'].toString().trim();
+            }
+            return item.toString().trim();
+          })
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (parts.isNotEmpty) return parts.join('; ');
+    }
+
+    final text = rawDetail.toString().trim();
+    return text.isEmpty ? null : text;
+  }
+
+  static String extractErrorMessage(
+    http.Response response,
+    LanguageManager lang, {
+    String? fallbackEn,
+    String? fallbackMr,
+  }) {
+    final detail = extractBackendDetail(response.body);
+    final localizedKnown = _localizeKnownBackendMessage(detail, lang);
+    if (localizedKnown != null) return localizedKnown;
+
+    switch (response.statusCode) {
+      case 400:
+        return detail ??
+            lang.getText(
+              'Invalid request. Please check your entered details.',
+              'चुकीची विनंती. कृपया भरलेली माहिती तपासा.',
+            );
+      case 401:
+        return detail ??
+            lang.getText(
+              'Invalid email or password.',
+              'ई-मेल किंवा पासवर्ड चुकीचा आहे.',
+            );
+      case 404:
+        return detail ??
+            lang.getText(
+              'Requested account or record was not found.',
+              'मागवलेले खाते किंवा माहिती सापडली नाही.',
+            );
+      case 409:
+        return detail ??
+            lang.getText(
+              'This email is already registered. Please log in instead.',
+              'हा ई-मेल आधीच नोंदवलेला आहे. कृपया लॉगिन करा.',
+            );
+      case 422:
+        return detail ??
+            lang.getText(
+              'Please check the entered values and try again.',
+              'कृपया भरलेली मूल्ये तपासा आणि पुन्हा प्रयत्न करा.',
+            );
+      case 500:
+        return detail ??
+            lang.getText(
+              'Internal server error. Please try again later.',
+              'सर्व्हरमध्ये तांत्रिक त्रुटी आली आहे. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा.',
+            );
+      case 502:
+        return detail ??
+            lang.getText(
+              'External service unavailable. Please try again.',
+              'बाह्य सेवा सध्या उपलब्ध नाही. कृपया पुन्हा प्रयत्न करा.',
+            );
+      case 503:
+        return detail ??
+            lang.getText(
+              'Service temporarily unavailable. Please try again shortly.',
+              'सेवा तात्पुरती उपलब्ध नाही. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा.',
+            );
+      case 504:
+        return detail ??
+            lang.getText(
+              'Server timed out. Please try again.',
+              'सर्व्हरचा प्रतिसाद मिळण्यास उशीर झाला. कृपया पुन्हा प्रयत्न करा.',
+            );
+      default:
+        return detail ??
+            lang.getText(
+              fallbackEn ?? 'Request failed (HTTP ${response.statusCode}).',
+              fallbackMr ?? 'विनंती अयशस्वी झाली (HTTP ${response.statusCode}).',
+            );
+    }
+  }
+
+  static String? _localizeKnownBackendMessage(
+    String? detail,
+    LanguageManager lang,
+  ) {
+    if (detail == null || !lang.isMarathi) return detail;
+
+    final lower = detail.toLowerCase();
+    if (lower.contains('email already registered')) {
+      return 'हा ई-मेल आधीच नोंदवलेला आहे. कृपया लॉगिन करा.';
+    }
+    if (lower.contains('invalid email or password')) {
+      return 'ई-मेल किंवा पासवर्ड चुकीचा आहे.';
+    }
+    if (lower.contains('all fields are required')) {
+      return 'कृपया सर्व आवश्यक माहिती भरा.';
+    }
+    if (lower.contains('email and password are required')) {
+      return 'ई-मेल आणि पासवर्ड आवश्यक आहेत.';
+    }
+    if (lower.contains('valid email address')) {
+      return 'कृपया योग्य ई-मेल टाका.';
+    }
+    if (lower.contains('name must be at least 3')) {
+      return 'पूर्ण नाव किमान 3 अक्षरांचे असावे.';
+    }
+    if (lower.contains('mobile number must be 10 digits')) {
+      return 'मोबाईल नंबर 10 अंकी असावा.';
+    }
+    if (lower.contains('password must be at least 6')) {
+      return 'पासवर्ड किमान 6 अक्षरांचा असावा.';
+    }
+    if (lower.contains('database error') || lower.contains('database connection')) {
+      return 'डेटाबेसशी संपर्क साधताना त्रुटी आली. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('farmer account not found')) {
+      return 'शेतकरी खाते सापडले नाही. कृपया पुन्हा लॉगिन करा.';
+    }
+    if (lower.contains('plant disease api key is not configured')) {
+      return 'पीक रोग तपासणी API की सर्व्हरवर सेट केलेली नाही.';
+    }
+    if (lower.contains('upload a jpg, jpeg or png')) {
+      return 'कृपया JPG, JPEG किंवा PNG स्वरूपातील पिकाचा फोटो अपलोड करा.';
+    }
+    if (lower.contains('uploaded image is empty')) {
+      return 'अपलोड केलेला फोटो रिकामा आहे. कृपया दुसरा फोटो निवडा.';
+    }
+    if (lower.contains('invalid image format')) {
+      return 'चुकीचा फोटो प्रकार. कृपया JPG किंवा PNG फोटो अपलोड करा.';
+    }
+    if (lower.contains('could not read the image')) {
+      return 'फोटो वाचता आला नाही. कृपया स्पष्ट पिकाचा फोटो अपलोड करा.';
+    }
+    if (lower.contains('could not connect to the plant health service')) {
+      return 'पीक आरोग्य सेवेशी संपर्क साधता आला नाही. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('api usage and credits') ||
+        lower.contains('plant health service returned an error')) {
+      return 'पीक आरोग्य सेवेत त्रुटी आली आहे. कृपया API वापर आणि क्रेडिट तपासा.';
+    }
+    if (lower.contains('unexpected error occurred during disease detection')) {
+      return 'रोग तपासणीदरम्यान अनपेक्षित त्रुटी आली. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('please provide a question or a plant image')) {
+      return 'कृपया प्रश्न लिहा किंवा रोपाचा फोटो जोडा.';
+    }
+    if (lower.contains('plant image must be smaller than 10 mb')) {
+      return 'रोपाचा फोटो 10 MB पेक्षा लहान असावा.';
+    }
+    if (lower.contains('could not read the uploaded plant image')) {
+      return 'अपलोड केलेला रोपाचा फोटो वाचता आला नाही.';
+    }
+    if (lower.contains('upload a jpg, jpeg, png or webp') ||
+        lower.contains('use jpg, png, or webp')) {
+      return 'चुकीचा फोटो प्रकार. कृपया JPG, PNG किंवा WEBP फोटो अपलोड करा.';
+    }
+    if (lower.contains('uploaded plant image is empty')) {
+      return 'अपलोड केलेला फोटो रिकामा आहे. कृपया पुन्हा निवडा.';
+    }
+    if (lower.contains('gemini ai service is not configured')) {
+      return 'AI सहाय्यक सेवा सर्व्हरवर सेट केलेली नाही.';
+    }
+    if (lower.contains('ai assistant is temporarily unavailable')) {
+      return 'AI सहाय्यक तात्पुरता उपलब्ध नाही. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('ai assistant returned an empty response')) {
+      return 'AI सहाय्यकाकडून प्रतिसाद मिळाला नाही. कृपया पुन्हा प्रयत्न करा.';
+    }
+    if (lower.contains('could not load chat history')) {
+      return 'मागील चॅट इतिहास लोड करता आला नाही.';
+    }
+    if (lower.contains('could not clear chat history')) {
+      return 'चॅट इतिहास साफ करता आला नाही.';
+    }
+    if (lower.contains('not authorized to access another user')) {
+      return 'दुसऱ्या वापरकर्त्याची चॅट माहिती पाहण्याची परवानगी नाही.';
+    }
+    return detail;
+  }
+
+  static String formatException(
+    Object error,
+    LanguageManager lang, {
+    String? fallbackEn,
+    String? fallbackMr,
+  }) {
+    if (error is TimeoutException) {
+      return lang.getText(
+        'Request timed out. Please check your connection and try again.',
+        'विनंतीची वेळ संपली. कृपया इंटरनेट कनेक्शन तपासून पुन्हा प्रयत्न करा.',
+      );
+    }
+    if (error is SocketException || error is http.ClientException) {
+      return lang.getText(
+        fallbackEn ?? 'Network connection error. Please check your internet and backend server.',
+        fallbackMr ?? 'नेटवर्क कनेक्शन त्रुटी. कृपया इंटरनेट आणि बॅकएंड सर्व्हर तपासा.',
+      );
+    }
+    return lang.getText(
+      fallbackEn ?? 'Server connection failed. Please check the backend.',
+      fallbackMr ?? 'सर्व्हरशी कनेक्ट होता आले नाही. कृपया बॅकएंड तपासा.',
+    );
+  }
+}
