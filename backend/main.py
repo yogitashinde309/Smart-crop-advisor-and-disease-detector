@@ -742,9 +742,11 @@ def normalize_location(value):
 
 GEOCODE_CACHE_TTL_SECONDS = 86400.0  # 24 hours for taluka/district coordinates
 WEATHER_CACHE_TTL_SECONDS = 600.0    # 10 minutes for live weather conditions
+OPEN_METEO_COOLDOWN_SECONDS = 300.0  # 5 minutes skip after Open-Meteo HTTP 429
 _WEATHER_CACHE_LOCK = threading.Lock()
 _GEOCODE_CACHE: Dict[tuple, tuple] = {}
 _WEATHER_CACHE: Dict[tuple, tuple] = {}
+_OPEN_METEO_COOLDOWN_UNTIL = 0.0
 
 
 def _location_cache_key(taluka: Any, district: Any, state: Any) -> tuple:
@@ -783,10 +785,54 @@ def _set_cached_entry(
 
 
 def _clear_weather_caches() -> None:
-    """Clear in-memory geocoding and weather caches (used by tests)."""
+    """Clear in-memory geocoding/weather caches and rate-limit cooldown (used by tests)."""
+    global _OPEN_METEO_COOLDOWN_UNTIL
     with _WEATHER_CACHE_LOCK:
         _GEOCODE_CACHE.clear()
         _WEATHER_CACHE.clear()
+        _OPEN_METEO_COOLDOWN_UNTIL = 0.0
+
+
+def _is_open_meteo_cooled_down() -> bool:
+    """Return True while Open-Meteo is temporarily skipped after an HTTP 429."""
+    now = time.monotonic()
+    with _WEATHER_CACHE_LOCK:
+        return now < _OPEN_METEO_COOLDOWN_UNTIL
+
+
+def _mark_open_meteo_rate_limited() -> None:
+    """Record a short Open-Meteo cooldown after receiving HTTP 429."""
+    global _OPEN_METEO_COOLDOWN_UNTIL
+    with _WEATHER_CACHE_LOCK:
+        _OPEN_METEO_COOLDOWN_UNTIL = (
+            time.monotonic() + OPEN_METEO_COOLDOWN_SECONDS
+        )
+
+
+def _is_http_429(exc: Exception) -> bool:
+    """Return True when exc is a requests HTTPError with status 429."""
+    return (
+        isinstance(exc, requests.HTTPError)
+        and exc.response is not None
+        and exc.response.status_code == 429
+    )
+
+
+def _external_weather_get(
+    url: str,
+    params: Optional[dict] = None,
+    headers: Optional[dict] = None,
+    timeout=(5, 8),
+):
+    """Perform a single bounded GET request to fallback geocoding/weather providers."""
+    response = requests.get(
+        url,
+        params=params,
+        headers=headers,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 def _open_meteo_get(url: str, params: dict, timeout=(6, 10)):
@@ -815,21 +861,19 @@ def _raise_weather_http_error(exc: Exception, service_name: str = "Weather"):
         raise HTTPException(
             status_code=504,
             detail=(
-                f"{service_name} service timed out while connecting to Open-Meteo. "
+                f"{service_name} service timed out while connecting to weather provider. "
                 "Please check your internet connection and try again."
             ),
         ) from exc
 
-    if isinstance(exc, requests.HTTPError):
-        status = exc.response.status_code if exc.response is not None else None
-        if status == 429:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    f"{service_name} service is temporarily busy (rate limited). "
-                    "Please try again shortly."
-                ),
-            ) from exc
+    if _is_http_429(exc):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"{service_name} service is temporarily busy (rate limited). "
+                "Please try again shortly."
+            ),
+        ) from exc
 
     if isinstance(exc, requests.ConnectionError):
         err_text = str(exc).lower()
@@ -841,7 +885,7 @@ def _raise_weather_http_error(exc: Exception, service_name: str = "Weather"):
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    f"Could not resolve Open-Meteo {service_name.lower()} server "
+                    f"Could not resolve weather {service_name.lower()} server "
                     "(DNS/network error). Please check internet or DNS settings "
                     "and try again."
                 ),
@@ -849,7 +893,7 @@ def _raise_weather_http_error(exc: Exception, service_name: str = "Weather"):
         raise HTTPException(
             status_code=503,
             detail=(
-                f"Unable to connect to Open-Meteo {service_name.lower()} service. "
+                f"Unable to connect to weather {service_name.lower()} service. "
                 "Please check your internet connection and try again."
             ),
         ) from exc
@@ -858,6 +902,293 @@ def _raise_weather_http_error(exc: Exception, service_name: str = "Weather"):
         status_code=502,
         detail=f"{service_name} service returned an invalid response. Please try again.",
     ) from exc
+
+
+def _geocode_via_openweathermap(taluka: str, district: str, state: str) -> Optional[dict]:
+    """Resolve Indian taluka/district coordinates using OpenWeatherMap Direct Geocoding."""
+    api_key = (WEATHER_API_KEY or os.getenv("WEATHER_API_KEY") or "").strip()
+    if not api_key:
+        return None
+
+    queries = [
+        f"{taluka},{state},IN",
+        f"{taluka},IN",
+        f"{district},{state},IN",
+    ]
+    for query in queries:
+        try:
+            results = _external_weather_get(
+                "https://api.openweathermap.org/geo/1.0/direct",
+                params={"q": query, "limit": 5, "appid": api_key},
+                timeout=(5, 8),
+            )
+            if not isinstance(results, list):
+                continue
+            for item in results:
+                if str(item.get("country", "")).upper() != "IN":
+                    continue
+                if item.get("lat") is not None and item.get("lon") is not None:
+                    return {
+                        "name": item.get("name", taluka),
+                        "country_code": "IN",
+                        "admin1": item.get("state", state),
+                        "latitude": float(item["lat"]),
+                        "longitude": float(item["lon"]),
+                    }
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            logger.warning("OpenWeatherMap geocoding fallback failed: %s", type(exc).__name__)
+    return None
+
+
+def _geocode_via_nominatim(taluka: str, district: str, state: str) -> Optional[dict]:
+    """Resolve Indian taluka/district coordinates via OpenStreetMap Nominatim."""
+    queries = [
+        f"{taluka}, {district}, {state}, India",
+        f"{district}, {state}, India",
+    ]
+    headers = {"User-Agent": "SmartCropAdvisor/1.0 (https://github.com/yogitashinde309)"}
+    for query in queries:
+        try:
+            results = _external_weather_get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": query, "format": "json", "countrycodes": "in", "limit": 3},
+                headers=headers,
+                timeout=(5, 8),
+            )
+            if not isinstance(results, list):
+                continue
+            for item in results:
+                if item.get("lat") is not None and item.get("lon") is not None:
+                    return {
+                        "name": taluka,
+                        "country_code": "IN",
+                        "admin1": state,
+                        "latitude": float(item["lat"]),
+                        "longitude": float(item["lon"]),
+                    }
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            logger.warning("Nominatim geocoding fallback failed: %s", type(exc).__name__)
+    return None
+
+
+def _geocode_fallback_providers(taluka: str, district: str, state: str) -> Optional[dict]:
+    """Try non-Open-Meteo live geocoding providers in order."""
+    place = _geocode_via_openweathermap(taluka, district, state)
+    if place is not None:
+        return place
+    return _geocode_via_nominatim(taluka, district, state)
+
+
+def _owm_code_to_description(code: Any) -> str:
+    """Map OpenWeatherMap weather condition ID to AppTranslations description."""
+    try:
+        cid = int(code)
+    except (TypeError, ValueError):
+        return "Weather conditions unavailable"
+
+    if cid == 800:
+        return "Clear sky"
+    if cid == 801:
+        return "Mainly clear"
+    if cid == 802:
+        return "Partly cloudy"
+    if cid in (803, 804):
+        return "Overcast"
+    if 700 <= cid < 800:
+        return "Fog"
+    if 300 <= cid < 310:
+        return "Light drizzle"
+    if 310 <= cid < 400:
+        return "Moderate drizzle"
+    if cid == 500:
+        return "Slight rain"
+    if cid == 501:
+        return "Moderate rain"
+    if 502 <= cid <= 504:
+        return "Heavy rain"
+    if cid == 520:
+        return "Rain showers"
+    if 521 <= cid <= 531:
+        return "Moderate rain showers"
+    if 200 <= cid < 300:
+        return "Thunderstorm"
+    return "Weather conditions unavailable"
+
+
+def _met_symbol_to_description(symbol_code: Any) -> str:
+    """Map MET Norway symbol_code to AppTranslations description."""
+    code = str(symbol_code or "").lower()
+    if not code:
+        return "Weather conditions unavailable"
+    if "thunder" in code:
+        return "Thunderstorm"
+    if "heavyrain" in code:
+        return "Heavy rain"
+    if "rainshowers" in code:
+        return "Rain showers"
+    if "lightrain" in code:
+        return "Slight rain"
+    if "rain" in code:
+        return "Moderate rain"
+    if "fog" in code:
+        return "Fog"
+    if "clearsky" in code:
+        return "Clear sky"
+    if "fair" in code:
+        return "Mainly clear"
+    if "partlycloudy" in code:
+        return "Partly cloudy"
+    if "cloudy" in code:
+        return "Overcast"
+    return "Weather conditions unavailable"
+
+
+def _fetch_weather_openweathermap(
+    latitude: float,
+    longitude: float,
+    taluka: str,
+    district: str,
+    state: str,
+) -> Optional[dict]:
+    """Fetch live current weather from OpenWeatherMap using configured WEATHER_API_KEY."""
+    api_key = (WEATHER_API_KEY or os.getenv("WEATHER_API_KEY") or "").strip()
+    if not api_key:
+        return None
+
+    try:
+        data = _external_weather_get(
+            "https://api.openweathermap.org/data/2.5/weather",
+            params={
+                "lat": latitude,
+                "lon": longitude,
+                "appid": api_key,
+                "units": "metric",
+            },
+            timeout=(5, 8),
+        )
+        main_block = data.get("main") if isinstance(data, dict) else None
+        if not isinstance(main_block, dict):
+            return None
+        temp = main_block.get("temp")
+        humidity = main_block.get("humidity")
+        if temp is None or humidity is None:
+            return None
+
+        rain_block = data.get("rain") if isinstance(data.get("rain"), dict) else {}
+        if rain_block.get("1h") is not None:
+            rainfall = float(rain_block["1h"])
+        elif rain_block.get("3h") is not None:
+            rainfall = round(float(rain_block["3h"]) / 3.0, 2)
+        else:
+            rainfall = 0.0
+
+        weather_list = data.get("weather") or []
+        condition_id = (
+            weather_list[0].get("id")
+            if isinstance(weather_list, list) and weather_list and isinstance(weather_list[0], dict)
+            else None
+        )
+        wind_block = data.get("wind") if isinstance(data.get("wind"), dict) else {}
+
+        return {
+            "location": taluka,
+            "district": district,
+            "state": state,
+            "temperature": float(temp),
+            "humidity": float(humidity),
+            "rainfall": rainfall,
+            "description": _owm_code_to_description(condition_id),
+            "wind_speed": wind_block.get("speed"),
+            "latitude": latitude,
+            "longitude": longitude,
+            "weather_time": None,
+            "timezone": "Asia/Kolkata",
+        }
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        logger.warning("OpenWeatherMap weather fallback failed: %s", type(exc).__name__)
+        return None
+
+
+def _fetch_weather_met_no(
+    latitude: float,
+    longitude: float,
+    taluka: str,
+    district: str,
+    state: str,
+) -> Optional[dict]:
+    """Fetch live current weather from MET Norway Locationforecast (no API key required)."""
+    try:
+        data = _external_weather_get(
+            "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+            params={"lat": round(float(latitude), 4), "lon": round(float(longitude), 4)},
+            headers={"User-Agent": "SmartCropAdvisor/1.0 (https://github.com/yogitashinde309)"},
+            timeout=(5, 8),
+        )
+        timeseries = (
+            data.get("properties", {}).get("timeseries", [])
+            if isinstance(data, dict)
+            else []
+        )
+        if not timeseries or not isinstance(timeseries[0], dict):
+            return None
+
+        entry = timeseries[0]
+        entry_data = entry.get("data", {})
+        instant = entry_data.get("instant", {}).get("details", {})
+        temp = instant.get("air_temperature")
+        humidity = instant.get("relative_humidity")
+        if temp is None or humidity is None:
+            return None
+
+        next_1h = entry_data.get("next_1_hours") or {}
+        next_6h = entry_data.get("next_6_hours") or {}
+        precip_1h = next_1h.get("details", {}).get("precipitation_amount")
+        precip_6h = next_6h.get("details", {}).get("precipitation_amount")
+        if precip_1h is not None:
+            rainfall = float(precip_1h)
+        elif precip_6h is not None:
+            rainfall = round(float(precip_6h) / 6.0, 2)
+        else:
+            rainfall = 0.0
+
+        symbol_code = (
+            next_1h.get("summary", {}).get("symbol_code")
+            or next_6h.get("summary", {}).get("symbol_code")
+        )
+
+        return {
+            "location": taluka,
+            "district": district,
+            "state": state,
+            "temperature": float(temp),
+            "humidity": float(humidity),
+            "rainfall": rainfall,
+            "description": _met_symbol_to_description(symbol_code),
+            "wind_speed": instant.get("wind_speed"),
+            "latitude": latitude,
+            "longitude": longitude,
+            "weather_time": entry.get("time"),
+            "timezone": "UTC",
+        }
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        logger.warning("MET Norway weather fallback failed: %s", type(exc).__name__)
+        return None
+
+
+def _weather_fallback_providers(
+    latitude: float,
+    longitude: float,
+    taluka: str,
+    district: str,
+    state: str,
+) -> Optional[dict]:
+    """Try non-Open-Meteo live weather providers in order."""
+    result = _fetch_weather_openweathermap(
+        latitude, longitude, taluka, district, state
+    )
+    if result is not None:
+        return result
+    return _fetch_weather_met_no(latitude, longitude, taluka, district, state)
 
 
 def geocode_taluka(taluka, district, state="Maharashtra"):
@@ -873,7 +1204,7 @@ def geocode_taluka(taluka, district, state="Maharashtra"):
         logger.info("Geocode cache hit (TTL=%ss)", int(GEOCODE_CACHE_TTL_SECONDS))
         return cached_place
 
-    # First try searching the taluka with district and state.
+    # First try Open-Meteo unless temporarily cooled down after a 429.
     search_names = [
         f"{taluka}, {district}, {state}, India",
         f"{taluka}, Maharashtra, India",
@@ -883,54 +1214,69 @@ def geocode_taluka(taluka, district, state="Maharashtra"):
     had_success_response = False
     last_network_exc: Optional[Exception] = None
 
-    for search_name in search_names:
-        try:
-            payload = _open_meteo_get(
-                "https://geocoding-api.open-meteo.com/v1/search",
-                params={
-                    "name": search_name,
-                    "count": 10,
-                    "language": "en",
-                    "format": "json",
-                },
-                timeout=(6, 10),
+    if not _is_open_meteo_cooled_down():
+        for search_name in search_names:
+            try:
+                payload = _open_meteo_get(
+                    "https://geocoding-api.open-meteo.com/v1/search",
+                    params={
+                        "name": search_name,
+                        "count": 10,
+                        "language": "en",
+                        "format": "json",
+                    },
+                    timeout=(6, 10),
+                )
+                had_success_response = True
+                results = payload.get("results", [])
+
+                for place in results:
+                    if place.get("country_code", "").upper() != "IN":
+                        continue
+
+                    if (
+                        place.get("latitude") is not None
+                        and place.get("longitude") is not None
+                    ):
+                        _set_cached_entry(
+                            _GEOCODE_CACHE,
+                            cache_key,
+                            place,
+                            GEOCODE_CACHE_TTL_SECONDS,
+                        )
+                        logger.info(
+                            "Geocode live lookup succeeded (lat=%s, lon=%s)",
+                            place.get("latitude"),
+                            place.get("longitude"),
+                        )
+                        return dict(place)
+
+            except (requests.RequestException, ValueError) as exc:
+                last_network_exc = exc
+                logger.warning(
+                    "Geocoding attempt failed: %s",
+                    type(exc).__name__,
+                )
+                if _is_http_429(exc):
+                    _mark_open_meteo_rate_limited()
+                    break
+
+    # Fall back to OpenWeatherMap / Nominatim when Open-Meteo is rate-limited or unavailable.
+    if not had_success_response:
+        fallback_place = _geocode_fallback_providers(taluka, district, state)
+        if fallback_place is not None:
+            _set_cached_entry(
+                _GEOCODE_CACHE,
+                cache_key,
+                fallback_place,
+                GEOCODE_CACHE_TTL_SECONDS,
             )
-            had_success_response = True
-            results = payload.get("results", [])
-
-            for place in results:
-                if place.get("country_code", "").upper() != "IN":
-                    continue
-
-                if (
-                    place.get("latitude") is not None
-                    and place.get("longitude") is not None
-                ):
-                    _set_cached_entry(
-                        _GEOCODE_CACHE,
-                        cache_key,
-                        place,
-                        GEOCODE_CACHE_TTL_SECONDS,
-                    )
-                    logger.info(
-                        "Geocode live lookup succeeded (lat=%s, lon=%s)",
-                        place.get("latitude"),
-                        place.get("longitude"),
-                    )
-                    return dict(place)
-
-        except (requests.RequestException, ValueError) as exc:
-            last_network_exc = exc
-            logger.warning(
-                "Geocoding attempt failed: %s",
-                type(exc).__name__,
+            logger.info(
+                "Geocode fallback succeeded (lat=%s, lon=%s)",
+                fallback_place.get("latitude"),
+                fallback_place.get("longitude"),
             )
-            if (
-                isinstance(exc, requests.HTTPError)
-                and exc.response is not None
-                and exc.response.status_code == 429
-            ):
-                break
+            return dict(fallback_place)
 
     if not had_success_response and last_network_exc is not None:
         _raise_weather_http_error(last_network_exc, "Location")
@@ -962,36 +1308,75 @@ def get_live_weather(taluka, district, state="Maharashtra"):
     place = geocode_taluka(taluka, district, state)
     latitude = place["latitude"]
     longitude = place["longitude"]
-    try:
-        data = _open_meteo_get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": latitude,
-                "longitude": longitude,
-                "current": (
-                    "temperature_2m,"
-                    "relative_humidity_2m,"
-                    "precipitation,"
-                    "weather_code,"
-                    "wind_speed_10m"
-                ),
-                "timezone": "auto"
-            },
-            timeout=(6, 10),
-        )
+
+    open_meteo_exc: Optional[Exception] = None
+    data = None
+    if not _is_open_meteo_cooled_down():
+        try:
+            data = _open_meteo_get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": latitude,
+                    "longitude": longitude,
+                    "current": (
+                        "temperature_2m,"
+                        "relative_humidity_2m,"
+                        "precipitation,"
+                        "weather_code,"
+                        "wind_speed_10m"
+                    ),
+                    "timezone": "auto"
+                },
+                timeout=(6, 10),
+            )
+        except (requests.RequestException, ValueError) as exc:
+            open_meteo_exc = exc
+            if _is_http_429(exc):
+                _mark_open_meteo_rate_limited()
+                logger.warning("Open-Meteo forecast rate-limited (429); using fallback provider")
+            else:
+                logger.warning("Open-Meteo forecast failed (%s); trying fallback provider", type(exc).__name__)
+
+    if isinstance(data, dict):
         current = data.get("current", {})
-    except (requests.RequestException, ValueError) as exc:
-        logger.exception("Weather request failed")
-        _raise_weather_http_error(exc, "Weather")
-    required = [
-        "temperature_2m",
-        "relative_humidity_2m",
-        "precipitation"
-    ]
-    if any(current.get(key) is None for key in required):
+        required = [
+            "temperature_2m",
+            "relative_humidity_2m",
+            "precipitation"
+        ]
+        if any(current.get(key) is None for key in required):
+            fallback_weather = _weather_fallback_providers(
+                latitude, longitude, taluka, district, state
+            )
+            if fallback_weather is not None:
+                _set_cached_entry(
+                    _WEATHER_CACHE,
+                    cache_key,
+                    fallback_weather,
+                    WEATHER_CACHE_TTL_SECONDS,
+                )
+                return fallback_weather
+            raise HTTPException(
+                status_code=502,
+                detail="Incomplete weather data received."
+            )
+    else:
+        fallback_weather = _weather_fallback_providers(
+            latitude, longitude, taluka, district, state
+        )
+        if fallback_weather is not None:
+            _set_cached_entry(
+                _WEATHER_CACHE,
+                cache_key,
+                fallback_weather,
+                WEATHER_CACHE_TTL_SECONDS,
+            )
+            return fallback_weather
+        if open_meteo_exc is not None:
+            _raise_weather_http_error(open_meteo_exc, "Weather")
         raise HTTPException(
-            status_code=502,
-            detail="Incomplete weather data received."
+            status_code=503,
+            detail="Weather service is temporarily busy (rate limited). Please try again shortly.",
         )
     descriptions = {
         0: "Clear sky",
@@ -1191,25 +1576,29 @@ def correct_ph(raw_text: str):
     return None
 
 
-def extract_soil_report_values(image: Image.Image):
+def extract_soil_report_values(
+    image: Optional[Image.Image],
+    pre_extracted_text: Optional[str] = None,
+):
     import re
     import pytesseract
     from PIL import ImageOps
 
-    image = ImageOps.exif_transpose(image).convert("L")
-    image = ImageOps.autocontrast(image)
+    if image is not None:
+        image = ImageOps.exif_transpose(image).convert("L")
+        image = ImageOps.autocontrast(image)
 
-    # Keep aspect ratio while bounding resolution: downscale oversized mobile
-    # photos instead of 2x-upscaling them, and upscale only low-res images.
-    max_dim = max(image.width, image.height)
-    if max_dim > 2200:
-        image.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
-    elif image.width < 1200:
-        scale = max(2, min(4, 2400 // max(image.width, 1)))
-        image = image.resize(
-            (image.width * scale, image.height * scale),
-            Image.Resampling.LANCZOS,
-        )
+        # Keep aspect ratio while bounding resolution: downscale oversized mobile
+        # photos, avoid upscaling >=1600px portrait photos, and integer-upscale tiny scans.
+        max_dim = max(image.width, image.height)
+        if max_dim > 2200:
+            image.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
+        elif image.width < 1200 and max_dim < 1600:
+            scale = max(2, min(3, 2200 // max(image.width, 1)))
+            image = image.resize(
+                (image.width * scale, image.height * scale),
+                Image.Resampling.LANCZOS,
+            )
 
     def clean(text):
         return re.sub(r"\s+", " ", text).strip().lower()
@@ -1482,30 +1871,14 @@ def extract_soil_report_values(image: Image.Image):
     values = {key: None for key in patterns}
     found_any_text = False
 
-    for psm in (6, 11, 12):
-        # After PSM 6 + 11, skip PSM 12 if core nutrients (P, K, pH) are already found.
-        if (
-            psm == 12
-            and values["phosphorus"] is not None
-            and values["potassium"] is not None
-            and values["ph"] is not None
-        ):
-            break
-
-        try:
-            text = pytesseract.image_to_string(
-                image, config=f"--oem 3 --psm {psm}"
-            )
-        except pytesseract.TesseractError:
-            continue
-
-        if not text.strip():
-            continue
-
+    def _apply_text_pass(raw_text: str, pass_label: str) -> None:
+        nonlocal found_any_text
+        if not raw_text or not raw_text.strip():
+            return
         found_any_text = True
-        lines = soil_section(text)
+        lines = soil_section(raw_text)
 
-        print(f"\nSOIL REPORT OCR (PSM {psm}):")
+        print(f"\nSOIL REPORT OCR ({pass_label}):")
         for line in lines:
             print(line)
 
@@ -1516,12 +1889,60 @@ def extract_soil_report_values(image: Image.Image):
             if candidate is not None:
                 values[key] = candidate
 
-        # Stop immediately if N, P, K, and pH are all extracted cleanly.
-        if all(
-            values[k] is not None
-            for k in ("nitrogen", "phosphorus", "potassium", "ph")
-        ):
-            break
+    if pre_extracted_text and pre_extracted_text.strip():
+        _apply_text_pass(pre_extracted_text, "PDF TEXT")
+
+    has_core_pk_ph = (
+        values["phosphorus"] is not None
+        and values["potassium"] is not None
+        and values["ph"] is not None
+    )
+
+    if not has_core_pk_ph and image is not None:
+        for psm in (6, 11, 12):
+            # After PSM 6 + 11, skip PSM 12 if core nutrients (P, K, pH) are already found.
+            if (
+                psm == 12
+                and values["phosphorus"] is not None
+                and values["potassium"] is not None
+                and values["ph"] is not None
+            ):
+                break
+
+            try:
+                text = pytesseract.image_to_string(
+                    image, config=f"--oem 3 --psm {psm}"
+                )
+            except pytesseract.TesseractError:
+                continue
+
+            if not text.strip():
+                continue
+
+            _apply_text_pass(text, f"PSM {psm}")
+
+            # Stop immediately if N, P, K, and pH are all extracted cleanly.
+            if all(
+                values[k] is not None
+                for k in ("nitrogen", "phosphorus", "potassium", "ph")
+            ):
+                break
+
+            # Also stop after PSM 6 when P, K, pH are found and no unparsed
+            # numeric Nitrogen appears on the report (avoids doubling OCR time).
+            if (
+                psm == 6
+                and values["phosphorus"] is not None
+                and values["potassium"] is not None
+                and values["ph"] is not None
+                and (
+                    not re.search(r"\bnitrogen\b", text, re.I)
+                    or re.search(
+                        r"\bnitrogen\b[^\n\r]*not\s+available", text, re.I
+                    )
+                )
+            ):
+                break
 
     if not found_any_text:
         raise ValueError("No readable text found in the soil report.")
@@ -1558,6 +1979,8 @@ def _process_and_store_soil_report(
     get_farmer(clean_user_id)
 
     actual_format = extension.lstrip(".").upper()
+    image: Optional[Image.Image] = None
+    pdf_text: Optional[str] = None
 
     try:
         if extension == ".pdf":
@@ -1569,20 +1992,37 @@ def _process_and_store_soil_report(
                     detail="The PDF contains no pages.",
                 )
 
-            # First page only, capping rendered dimension to keep OCR fast & RAM safe.
+            # First page only; fast-path digital PDFs when core values parse cleanly.
             page = pdf.load_page(0)
-            max_pt = max(page.rect.width, page.rect.height, 1.0)
-            zoom = min(2.0, 2200.0 / max_pt)
-            pix = page.get_pixmap(
-                matrix=fitz.Matrix(zoom, zoom),
-                alpha=False,
-            )
-            image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("L")
+            extracted_pdf_text = (page.get_text("text") or "").strip()
+            if len(extracted_pdf_text) >= 40 and any(
+                kw in extracted_pdf_text.lower()
+                for kw in ("ph", "phosphorus", "potassium", "nitrogen")
+            ):
+                try:
+                    candidate_values = extract_soil_report_values(
+                        None,
+                        pre_extracted_text=extracted_pdf_text,
+                    )
+                    if (
+                        candidate_values.get("phosphorus") is not None
+                        and candidate_values.get("potassium") is not None
+                        and candidate_values.get("ph") is not None
+                    ):
+                        pdf_text = extracted_pdf_text
+                except ValueError:
+                    pass
+
+            if pdf_text is None:
+                max_pt = max(page.rect.width, page.rect.height, 1.0)
+                zoom = min(2.0, 2200.0 / max_pt)
+                pix = page.get_pixmap(
+                    matrix=fitz.Matrix(zoom, zoom),
+                    alpha=False,
+                )
+                image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("L")
             pdf.close()
         else:
-            with Image.open(io.BytesIO(file_bytes)) as img:
-                img.verify()
-
             with Image.open(io.BytesIO(file_bytes)) as img:
                 actual_format = img.format or actual_format
                 if actual_format not in {"JPEG", "PNG"}:
@@ -1590,6 +2030,7 @@ def _process_and_store_soil_report(
                         status_code=400,
                         detail="Invalid image format.",
                     )
+                img.load()
                 image = ImageOps.exif_transpose(img).convert("L")
 
     except HTTPException:
@@ -1602,12 +2043,18 @@ def _process_and_store_soil_report(
         ) from exc
 
     try:
-        if os.getenv("DEBUG_SAVE_OCR_INPUT", "false").strip().lower() == "true":
+        if (
+            image is not None
+            and os.getenv("DEBUG_SAVE_OCR_INPUT", "false").strip().lower() == "true"
+        ):
             print("OCR INPUT IMAGE SIZE:", image.size)
             print("OCR INPUT IMAGE MODE:", image.mode)
             image.save(BASE_DIR / "ocr_input_debug.png")
 
-        soil_values = extract_soil_report_values(image)
+        soil_values = extract_soil_report_values(
+            image,
+            pre_extracted_text=pdf_text,
+        )
 
         print("DEBUG soil_values:", repr(soil_values))
         print("DEBUG return type:", type(soil_values))

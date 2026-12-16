@@ -222,6 +222,67 @@ class SoilOcrRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ctx_cross.exception.status_code, 404)
             self.assertFalse(fake_db.soil_reports.docs[1]["valuesVerified"])
 
+    async def test_portrait_image_not_upscaled_and_digital_pdf_uses_fast_text_path(self):
+        observed_sizes = []
+        observed_psms = []
+
+        def fake_ocr(img, config=""):
+            observed_sizes.append(img.size)
+            observed_psms.append(config)
+            return (
+                "Soil Nutrient Analysis Results\n"
+                "Soil pH 6.8\n"
+                "Phosphorus (P) 44 ppm\n"
+                "Potassium (K) 190 ppm\n"
+                "Nitrogen value is not available in this report."
+            )
+
+        portrait_img = Image.new("RGB", (1080, 1920), color="white")
+        with patch("pytesseract.image_to_string", side_effect=fake_ocr):
+            values = main.extract_soil_report_values(portrait_img)
+
+        self.assertEqual(observed_sizes, [(1080, 1920)])
+        self.assertEqual(len(observed_psms), 1)
+        self.assertEqual(values["phosphorus"], 44.0)
+        self.assertEqual(values["potassium"], 190.0)
+        self.assertEqual(values["ph"], 6.8)
+        self.assertIsNone(values["nitrogen"])
+
+        # Digital PDF with embedded text should parse without invoking Tesseract
+        import fitz
+
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text(
+            (72, 72),
+            "Soil Nutrient Analysis Results\n"
+            "Nitrogen 35 ppm\n"
+            "Phosphorus 22 ppm\n"
+            "Potassium 205 ppm\n"
+            "Soil pH 6.7\n",
+        )
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        farmer_id = ObjectId()
+        fake_db = FakeDb(farmer_id)
+        upload = UploadFile(
+            file=io.BytesIO(pdf_bytes),
+            filename="digital_report.pdf",
+            headers={"content-type": "application/pdf"},
+        )
+        with patch.object(main, "db", fake_db), patch(
+            "pytesseract.image_to_string"
+        ) as mock_tesseract:
+            res = await main.upload_soil_report(file=upload, userId=str(farmer_id))
+
+        mock_tesseract.assert_not_called()
+        self.assertTrue(res["success"])
+        self.assertEqual(res["soilData"]["N"], 35.0)
+        self.assertEqual(res["soilData"]["P"], 22.0)
+        self.assertEqual(res["soilData"]["K"], 205.0)
+        self.assertEqual(res["soilData"]["pH"], 6.7)
+
 
 if __name__ == "__main__":
     unittest.main()

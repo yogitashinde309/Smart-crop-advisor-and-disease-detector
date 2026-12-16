@@ -102,7 +102,7 @@ class WeatherAndRecommendationTests(unittest.TestCase):
             main,
             "_open_meteo_get",
             side_effect=[geocode_payload, dns_error],
-        ):
+        ), patch.object(main, "_weather_fallback_providers", return_value=None):
             with self.assertRaises(HTTPException) as ctx:
                 main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
 
@@ -126,7 +126,7 @@ class WeatherAndRecommendationTests(unittest.TestCase):
             main,
             "_open_meteo_get",
             side_effect=[geocode_payload, requests.Timeout("Read timed out")],
-        ):
+        ), patch.object(main, "_weather_fallback_providers", return_value=None):
             with self.assertRaises(HTTPException) as ctx:
                 main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
 
@@ -150,7 +150,7 @@ class WeatherAndRecommendationTests(unittest.TestCase):
             main,
             "_open_meteo_get",
             side_effect=[geocode_payload, incomplete_payload],
-        ):
+        ), patch.object(main, "_weather_fallback_providers", return_value=None):
             with self.assertRaises(HTTPException) as ctx:
                 main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
 
@@ -162,7 +162,7 @@ class WeatherAndRecommendationTests(unittest.TestCase):
             main,
             "_open_meteo_get",
             side_effect=requests.Timeout("Connect timed out"),
-        ):
+        ), patch.object(main, "_geocode_fallback_providers", return_value=None):
             with self.assertRaises(HTTPException) as ctx:
                 main.geocode_taluka("Chalisgaon", "Jalgaon", "Maharashtra")
 
@@ -269,7 +269,9 @@ class WeatherAndRecommendationTests(unittest.TestCase):
 
         with patch.object(
             main, "_open_meteo_get", side_effect=rate_err
-        ) as mock_get:
+        ) as mock_get, patch.object(
+            main, "_geocode_fallback_providers", return_value=None
+        ):
             with self.assertRaises(HTTPException) as ctx:
                 main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
 
@@ -346,8 +348,11 @@ class WeatherAndRecommendationTests(unittest.TestCase):
             # Once weather cache expires again and Open-Meteo times out, raise 504 (no stale/fake values).
             now[0] += main.WEATHER_CACHE_TTL_SECONDS + 5.0
             mock_get.side_effect = requests.Timeout("timed out")
-            with self.assertRaises(HTTPException) as ctx:
-                main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
+            with patch.object(
+                main, "_weather_fallback_providers", return_value=None
+            ):
+                with self.assertRaises(HTTPException) as ctx:
+                    main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
 
             self.assertEqual(ctx.exception.status_code, 504)
 
@@ -404,6 +409,99 @@ class WeatherAndRecommendationTests(unittest.TestCase):
         self.assertIn("step 5/5", joined_logs.lower())
         self.assertNotIn(farmer_id, joined_logs)
         self.assertNotIn("Private Village Farm", joined_logs)
+
+    def test_open_meteo_429_falls_back_to_openweathermap_and_activates_cooldown(self):
+        resp = requests.Response()
+        resp.status_code = 429
+        rate_err = requests.HTTPError("429 Too Many Requests", response=resp)
+
+        owm_geo_1 = [
+            {"name": "Chalisgaon", "country": "IN", "state": "Maharashtra", "lat": 20.4626, "lon": 75.0069}
+        ]
+        owm_weather_1 = {
+            "main": {"temp": 25.8, "humidity": 36},
+            "weather": [{"id": 802}],
+            "wind": {"speed": 4.2},
+        }
+        owm_geo_2 = [
+            {"name": "Baramati", "country": "IN", "state": "Maharashtra", "lat": 18.15, "lon": 74.58}
+        ]
+        owm_weather_2 = {
+            "main": {"temp": 29.0, "humidity": 42},
+            "weather": [{"id": 800}],
+            "rain": {"1h": 1.5},
+            "wind": {"speed": 3.0},
+        }
+
+        with patch.object(
+            main, "_open_meteo_get", side_effect=rate_err
+        ) as mock_open_meteo, patch.object(
+            main, "WEATHER_API_KEY", "test-owm-key"
+        ), patch.object(
+            main,
+            "_external_weather_get",
+            side_effect=[owm_geo_1, owm_weather_1, owm_geo_2, owm_weather_2],
+        ):
+            first = main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
+            self.assertEqual(first["temperature"], 25.8)
+            self.assertEqual(first["humidity"], 36.0)
+            self.assertEqual(first["rainfall"], 0.0)
+            self.assertEqual(first["description"], "Partly cloudy")
+            self.assertEqual(mock_open_meteo.call_count, 1)
+
+            # Second location during cooldown skips Open-Meteo completely.
+            second = main.get_live_weather("Baramati", "Pune", "Maharashtra")
+            self.assertEqual(second["temperature"], 29.0)
+            self.assertEqual(second["rainfall"], 1.5)
+            self.assertEqual(second["description"], "Clear sky")
+            self.assertEqual(mock_open_meteo.call_count, 1)
+
+    def test_open_meteo_and_owm_unavailable_falls_back_to_nominatim_and_met_no(self):
+        resp = requests.Response()
+        resp.status_code = 429
+        rate_err = requests.HTTPError("429 Too Many Requests", response=resp)
+
+        nominatim_payload = [{"lat": "20.4626", "lon": "75.0069"}]
+        met_payload = {
+            "properties": {
+                "timeseries": [
+                    {
+                        "time": "2026-12-16T14:00:00Z",
+                        "data": {
+                            "instant": {
+                                "details": {
+                                    "air_temperature": 27.4,
+                                    "relative_humidity": 48.0,
+                                    "wind_speed": 3.1,
+                                }
+                            },
+                            "next_1_hours": {
+                                "summary": {"symbol_code": "partlycloudy_day"},
+                                "details": {"precipitation_amount": 0.4},
+                            },
+                        },
+                    }
+                ]
+            }
+        }
+
+        with patch.object(
+            main, "_open_meteo_get", side_effect=rate_err
+        ), patch.object(
+            main, "WEATHER_API_KEY", ""
+        ), patch.dict(
+            main.os.environ, {"WEATHER_API_KEY": ""}, clear=False
+        ), patch.object(
+            main,
+            "_external_weather_get",
+            side_effect=[nominatim_payload, met_payload],
+        ):
+            weather = main.get_live_weather("Chalisgaon", "Jalgaon", "Maharashtra")
+
+        self.assertEqual(weather["temperature"], 27.4)
+        self.assertEqual(weather["humidity"], 48.0)
+        self.assertEqual(weather["rainfall"], 0.4)
+        self.assertEqual(weather["description"], "Partly cloudy")
 
 
 if __name__ == "__main__":
