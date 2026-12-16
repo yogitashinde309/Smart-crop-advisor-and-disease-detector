@@ -4,12 +4,11 @@ import 'package:http/http.dart' as http;
 import '../config/api_config.dart';
 import '../language_manager.dart';
 import '../services/api_client.dart';
-import '../services/app_preferences.dart';
 import '../services/auth_validators.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_button.dart';
 import '../widgets/language_switch.dart';
-import 'home_screen.dart';
+import 'login_screen.dart';
 
 class RegisterScreen extends StatefulWidget {
   final LanguageManager languageManager;
@@ -75,36 +74,24 @@ class _RegisterScreenState extends State<RegisterScreen> {
       if (response.statusCode == 200 &&
           data != null &&
           data['success'] == true) {
-        final userId = (data['userId'] ?? '').toString();
-        await AppPreferences.saveSession(
-          userId: userId,
-          userName: name,
-          userEmail: email,
-        );
-        if (!mounted) return;
-
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               lang.getText(
-                'Registration successful!',
-                'नोंदणी यशस्वी झाली!',
+                'Registration successful! Please log in to continue.',
+                'नोंदणी यशस्वी झाली! कृपया पुढे जाण्यासाठी लॉगिन करा.',
               ),
             ),
             backgroundColor: AppColors.success,
           ),
         );
 
-        Navigator.pushReplacement(
+        Navigator.pushAndRemoveUntil(
           context,
           MaterialPageRoute(
-            builder: (context) => HomeScreen(
-              languageManager: lang,
-              userId: userId,
-              userName: name,
-              userEmail: email,
-            ),
+            builder: (context) => LoginScreen(languageManager: lang),
           ),
+          (route) => false,
         );
       } else {
         ScaffoldMessenger.of(context).showSnackBar(

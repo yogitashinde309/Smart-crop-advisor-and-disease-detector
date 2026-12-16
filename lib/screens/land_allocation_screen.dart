@@ -1,10 +1,9 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../config/api_config.dart';
 import '../language_manager.dart';
+import '../services/api_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_button.dart';
 import '../widgets/feature_card.dart';
@@ -15,6 +14,7 @@ class LandAllocationScreen extends StatefulWidget {
   final List<Map<String, dynamic>> selectedCrops;
   final double totalLand;
   final String userId;
+  final http.Client? httpClient;
 
   const LandAllocationScreen({
     super.key,
@@ -22,6 +22,7 @@ class LandAllocationScreen extends StatefulWidget {
     required this.selectedCrops,
     required this.totalLand,
     required this.userId,
+    this.httpClient,
   });
 
   @override
@@ -29,8 +30,7 @@ class LandAllocationScreen extends StatefulWidget {
 }
 
 class _LandAllocationScreenState extends State<LandAllocationScreen> {
-  final TextEditingController firstLandController = TextEditingController();
-  final TextEditingController secondLandController = TextEditingController();
+  late List<TextEditingController> _landControllers;
 
   bool isSaving = false;
 
@@ -44,16 +44,43 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
   }
 
   double get _allocatedSum {
-    final a = double.tryParse(firstLandController.text.trim()) ?? 0;
-    final b = double.tryParse(secondLandController.text.trim()) ?? 0;
-    return a + b;
+    return _landControllers.fold<double>(
+      0,
+      (sum, controller) => sum + (double.tryParse(controller.text.trim()) ?? 0),
+    );
+  }
+
+  void _initControllers() {
+    _landControllers = List<TextEditingController>.generate(
+      widget.selectedCrops.length,
+      (_) {
+        final controller = TextEditingController();
+        controller.addListener(_onChanged);
+        return controller;
+      },
+    );
+  }
+
+  void _disposeControllers() {
+    for (final controller in _landControllers) {
+      controller.removeListener(_onChanged);
+      controller.dispose();
+    }
   }
 
   @override
   void initState() {
     super.initState();
-    firstLandController.addListener(_onChanged);
-    secondLandController.addListener(_onChanged);
+    _initControllers();
+  }
+
+  @override
+  void didUpdateWidget(covariant LandAllocationScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectedCrops.length != widget.selectedCrops.length) {
+      _disposeControllers();
+      _initControllers();
+    }
   }
 
   void _onChanged() {
@@ -62,14 +89,12 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
 
   @override
   void dispose() {
-    firstLandController.removeListener(_onChanged);
-    secondLandController.removeListener(_onChanged);
-    firstLandController.dispose();
-    secondLandController.dispose();
+    _disposeControllers();
     super.dispose();
   }
 
   Future<void> saveCropPlan() async {
+    final lang = widget.languageManager;
     if (widget.userId.trim().isEmpty) {
       showMessage(
         t(
@@ -81,32 +106,32 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
       return;
     }
 
-    if (widget.selectedCrops.length != 2) {
+    if (widget.selectedCrops.isEmpty || widget.selectedCrops.length > 3) {
       showMessage(
-        t('Please select exactly two crops.', 'कृपया नेमकी दोन पिके निवडा.'),
+        t('Please select 1 to 3 crops.', 'कृपया १ ते ३ पिके निवडा.'),
         isError: true,
       );
       return;
     }
 
-    final firstLand = double.tryParse(firstLandController.text.trim());
-    final secondLand = double.tryParse(secondLandController.text.trim());
-
-    if (firstLand == null ||
-        secondLand == null ||
-        firstLand <= 0 ||
-        secondLand <= 0) {
-      showMessage(
-        t(
-          'Enter valid land areas greater than 0 for both crops.',
-          'दोन्ही पिकांसाठी 0 पेक्षा जास्त जमिनीचे योग्य क्षेत्र भरा.',
-        ),
-        isError: true,
-      );
-      return;
+    final areas = <double>[];
+    for (final controller in _landControllers) {
+      final parsed = double.tryParse(controller.text.trim());
+      if (parsed == null || parsed <= 0) {
+        showMessage(
+          t(
+            'Enter valid land areas greater than 0 for all selected crops.',
+            'निवडलेल्या सर्व पिकांसाठी 0 पेक्षा जास्त जमिनीचे योग्य क्षेत्र भरा.',
+          ),
+          isError: true,
+        );
+        return;
+      }
+      areas.add(parsed);
     }
 
-    if (firstLand + secondLand > widget.totalLand) {
+    final totalAllocated = areas.fold<double>(0, (sum, area) => sum + area);
+    if (totalAllocated > widget.totalLand) {
       showMessage(
         t(
           'Allocated land exceeds total available land.',
@@ -117,9 +142,9 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
       return;
     }
 
-    final allocations = [
-      {'crop': rawCropName(widget.selectedCrops[0]), 'landArea': firstLand},
-      {'crop': rawCropName(widget.selectedCrops[1]), 'landArea': secondLand},
+    final allocations = <Map<String, dynamic>>[
+      for (var i = 0; i < widget.selectedCrops.length; i++)
+        {'crop': rawCropName(widget.selectedCrops[i]), 'landArea': areas[i]},
     ];
 
     final plan = <String, dynamic>{
@@ -131,13 +156,12 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
     setState(() => isSaving = true);
 
     try {
-      final response = await http
-          .post(
-            ApiConfig.uri('/crop-plans'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'userId': widget.userId, ...plan}),
-          )
-          .timeout(const Duration(seconds: 20));
+      final response = await ApiClient.postJson(
+        ApiConfig.uri('/crop-plans'),
+        {'userId': widget.userId, ...plan},
+        timeout: const Duration(seconds: 20),
+        client: widget.httpClient,
+      );
 
       if (!mounted) return;
 
@@ -157,20 +181,26 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
         Navigator.pop(context, plan);
       } else {
         showMessage(
-          t(
-            'Save failed (${response.statusCode}). Please check your inputs.',
-            'सेव्ह करता आले नाही (${response.statusCode}). कृपया माहिती तपासा.',
+          ApiClient.extractErrorMessage(
+            response,
+            lang,
+            fallbackEn:
+                'Save failed (${response.statusCode}). Please check your inputs.',
+            fallbackMr:
+                'सेव्ह करता आले नाही (${response.statusCode}). कृपया माहिती तपासा.',
           ),
           isError: true,
         );
       }
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
 
       showMessage(
-        t(
-          'Could not connect to backend. Check URL and server.',
-          'बॅकएंडशी कनेक्ट होता आले नाही. URL आणि सर्व्हर तपासा.',
+        ApiClient.formatException(
+          e,
+          lang,
+          fallbackEn: 'Could not connect to backend. Check URL and server.',
+          fallbackMr: 'बॅकएंडशी कनेक्ट होता आले नाही. URL आणि सर्व्हर तपासा.',
         ),
         isError: true,
       );
@@ -196,7 +226,7 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
   Widget build(BuildContext context) {
     final lang = LanguageScope.of(context);
 
-    if (widget.selectedCrops.length != 2) {
+    if (widget.selectedCrops.isEmpty || widget.selectedCrops.length > 3) {
       return Scaffold(
         appBar: AppBar(title: Text(lang.getText('Land Allocation', 'जमीन वाटप'))),
         body: Center(
@@ -205,8 +235,8 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
             child: InfoBanner(
               tone: BannerTone.warning,
               message: lang.getText(
-                'Exactly two crops are required.',
-                'नेमकी दोन पिके आवश्यक आहेत.',
+                'Select 1 to 3 crops to allocate land.',
+                'जमीन वाटपासाठी १ ते ३ पिके निवडा.',
               ),
             ),
           ),
@@ -214,8 +244,6 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
       );
     }
 
-    final firstRaw = rawCropName(widget.selectedCrops[0]);
-    final secondRaw = rawCropName(widget.selectedCrops[1]);
     final remaining = widget.totalLand - _allocatedSum;
     final overAllocated = remaining < 0;
 
@@ -257,21 +285,16 @@ class _LandAllocationScreenState extends State<LandAllocationScreen> {
                       ),
               ),
               const SizedBox(height: 16),
-              _CropAllocationCard(
-                index: 1,
-                cropName: lang.cropName(firstRaw),
-                controller: firstLandController,
-                label: lang.getText('Land area (acre)', 'जमिनीचे क्षेत्र (एकर)'),
-                hint: lang.getText('Enter land area', 'जमिनीचे क्षेत्र भरा'),
-              ),
-              const SizedBox(height: 12),
-              _CropAllocationCard(
-                index: 2,
-                cropName: lang.cropName(secondRaw),
-                controller: secondLandController,
-                label: lang.getText('Land area (acre)', 'जमिनीचे क्षेत्र (एकर)'),
-                hint: lang.getText('Enter land area', 'जमिनीचे क्षेत्र भरा'),
-              ),
+              for (var i = 0; i < widget.selectedCrops.length; i++) ...[
+                if (i > 0) const SizedBox(height: 12),
+                _CropAllocationCard(
+                  index: i + 1,
+                  cropName: lang.cropName(rawCropName(widget.selectedCrops[i])),
+                  controller: _landControllers[i],
+                  label: lang.getText('Land area (acre)', 'जमिनीचे क्षेत्र (एकर)'),
+                  hint: lang.getText('Enter land area', 'जमिनीचे क्षेत्र भरा'),
+                ),
+              ],
               const SizedBox(height: 14),
               InfoBanner(
                 tone: overAllocated ? BannerTone.error : BannerTone.info,

@@ -389,14 +389,6 @@ class _DiseaseDetectionScreenState extends State<DiseaseDetectionScreen> {
               ),
             ),
           ),
-          const SizedBox(height: 16),
-          InfoBanner(
-            tone: BannerTone.warning,
-            message: lang.getText(
-              'AI predictions may not always be accurate. Consult an agricultural expert before treatment.',
-              'AI चा अंदाज नेहमी अचूक असेलच असे नाही. उपचार करण्यापूर्वी कृषी तज्ज्ञांचा सल्ला घ्या.',
-            ),
-          ),
         ],
       ),
     );

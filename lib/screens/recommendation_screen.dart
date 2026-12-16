@@ -306,8 +306,11 @@ class _RecommendationScreenState extends State<RecommendationScreen> {
           const SizedBox(height: 16),
           AppPrimaryButton(
             icon: Icons.checklist_rounded,
-            label: lang.getText('Select Any 2 Crops', 'कोणतीही 2 पिके निवडा'),
-            onPressed: crops.length < 2
+            label: lang.getText(
+              'Select Crops (1–3)',
+              'पिके निवडा (१–३)',
+            ),
+            onPressed: crops.isEmpty
                 ? null
                 : () async {
                     final selectedCrops =
@@ -361,8 +364,8 @@ class _RecommendationScreenState extends State<RecommendationScreen> {
                       SnackBar(
                         content: Text(
                           lang.getText(
-                            'Your 2-crop farm plan is saved under My Farm → Crop Guidance.',
-                            'तुमची 2 पिकांची योजना माझी शेती → पीक मार्गदर्शन मध्ये सेव्ह झाली आहे.',
+                            'Your ${selectedCrops.length}-crop farm plan is saved under My Farm → Crop Guidance.',
+                            'तुमची ${selectedCrops.length} पिकांची योजना माझी शेती → पीक मार्गदर्शन मध्ये सेव्ह झाली आहे.',
                           ),
                         ),
                         backgroundColor: AppColors.success,

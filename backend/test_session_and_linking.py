@@ -250,6 +250,53 @@ class SessionAndUserIsolationTests(unittest.TestCase):
             self.assertFalse(unchanged["valuesVerified"])
             self.assertEqual(unchanged["phosphorus"], 30.0)
 
+    def test_save_crop_plan_supports_1_to_3_crops_and_rejects_empty_or_mismatch(self):
+        fake_db = FakeIsolatedDb()
+        user_id = str(ObjectId())
+        fake_db.users.insert_one({"_id": ObjectId(user_id), "name": "Farmer A"})
+
+        with patch.object(main, "db", fake_db):
+            for count, crops in [
+                (1, ["Rice"]),
+                (2, ["Rice", "Wheat"]),
+                (3, ["Rice", "Wheat", "Cotton"]),
+            ]:
+                allocations = [
+                    {"crop": crop, "landArea": 1.0} for crop in crops
+                ]
+                res = main.save_crop_plan(
+                    {
+                        "userId": user_id,
+                        "selectedCrops": crops,
+                        "totalLand": 5.0,
+                        "allocations": allocations,
+                    }
+                )
+                self.assertTrue(res["success"])
+                stored = main.get_crop_plan(user_id)["plan"]
+                self.assertEqual(len(stored["selectedCrops"]), count)
+                self.assertEqual(len(stored["allocations"]), count)
+
+            # Empty selection or >3 or mismatched allocations must fail with 422
+            for bad_crops, bad_allocs in [
+                ([], []),
+                (
+                    ["Rice", "Wheat", "Cotton", "Maize"],
+                    [{"crop": "Rice", "landArea": 1.0}] * 4,
+                ),
+                (["Rice", "Wheat"], [{"crop": "Rice", "landArea": 1.0}]),
+            ]:
+                with self.assertRaises(HTTPException) as ctx:
+                    main.save_crop_plan(
+                        {
+                            "userId": user_id,
+                            "selectedCrops": bad_crops,
+                            "totalLand": 5.0,
+                            "allocations": bad_allocs,
+                        }
+                    )
+                self.assertEqual(ctx.exception.status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

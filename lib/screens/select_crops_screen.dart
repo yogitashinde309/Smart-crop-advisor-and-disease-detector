@@ -23,26 +23,55 @@ class SelectCropsScreen extends StatefulWidget {
 class _SelectCropsScreenState extends State<SelectCropsScreen> {
   final Set<int> selectedIndexes = {};
 
+  int get _maxSelectable {
+    if (widget.recommendations.isEmpty) return 0;
+    return widget.recommendations.length > 3 ? 3 : widget.recommendations.length;
+  }
+
   void _toggleSelection(int index) {
     final lang = widget.languageManager;
+    final maxAllowed = _maxSelectable;
     setState(() {
       if (selectedIndexes.contains(index)) {
         selectedIndexes.remove(index);
-      } else if (selectedIndexes.length < 2) {
+      } else if (selectedIndexes.length < maxAllowed) {
         selectedIndexes.add(index);
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               lang.getText(
-                'You can select only 2 crops. Deselect one to change.',
-                'तुम्ही फक्त 2 पिके निवडू शकता. बदलण्यासाठी आधीचे एक पीक काढा.',
+                'You can select a maximum of $maxAllowed crops.',
+                'तुम्ही जास्तीत जास्त $maxAllowed पिके निवडू शकता.',
               ),
             ),
           ),
         );
       }
     });
+  }
+
+  void _continueWithSelection(LanguageManager lang) {
+    if (selectedIndexes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            lang.getText(
+              'Please select at least 1 crop to continue.',
+              'पुढे जाण्यासाठी कृपया किमान १ पीक निवडा.',
+            ),
+          ),
+          backgroundColor: AppColors.danger,
+        ),
+      );
+      return;
+    }
+
+    final sortedIndexes = selectedIndexes.toList()..sort();
+    final selectedCrops = sortedIndexes
+        .map((index) => widget.recommendations[index])
+        .toList();
+    Navigator.pop(context, selectedCrops);
   }
 
   @override
@@ -76,8 +105,8 @@ class _SelectCropsScreenState extends State<SelectCropsScreen> {
                     tone: BannerTone.info,
                     icon: Icons.checklist_rounded,
                     message: lang.getText(
-                      'Select any 2 crops from the recommendations to allocate land on your farm.',
-                      'तुमच्या शेतावर जमीन वाटपासाठी शिफारस केलेल्या पिकांमधून कोणतीही 2 पिके निवडा.',
+                      'Select 1 to $_maxSelectable crops from the recommendations to allocate land on your farm.',
+                      'तुमच्या शेतावर जमीन वाटपासाठी शिफारस केलेल्या पिकांमधून १ ते $_maxSelectable पिके निवडा.',
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -97,18 +126,18 @@ class _SelectCropsScreenState extends State<SelectCropsScreen> {
                           vertical: 5,
                         ),
                         decoration: BoxDecoration(
-                          color: selectedIndexes.length == 2
+                          color: selectedIndexes.isNotEmpty
                               ? AppColors.primaryMedium
                               : AppColors.primaryTint,
                           borderRadius: BorderRadius.circular(20),
                         ),
                         child: Text(
                           lang.getText(
-                            'Selected: ${selectedIndexes.length}/2',
-                            'निवडलेली: ${selectedIndexes.length}/2',
+                            'Selected: ${selectedIndexes.length}/$_maxSelectable',
+                            'निवडलेली: ${selectedIndexes.length}/$_maxSelectable',
                           ),
                           style: TextStyle(
-                            color: selectedIndexes.length == 2
+                            color: selectedIndexes.isNotEmpty
                                 ? Colors.white
                                 : AppColors.primary,
                             fontWeight: FontWeight.w700,
@@ -208,19 +237,21 @@ class _SelectCropsScreenState extends State<SelectCropsScreen> {
                 border: Border(top: BorderSide(color: AppColors.border)),
               ),
               child: AppPrimaryButton(
-                onPressed: selectedIndexes.length == 2
-                    ? () {
-                        final selectedCrops = selectedIndexes
-                            .map((index) => widget.recommendations[index])
-                            .toList();
-                        Navigator.pop(context, selectedCrops);
-                      }
-                    : null,
+                onPressed: widget.recommendations.isEmpty
+                    ? null
+                    : () => _continueWithSelection(lang),
                 icon: Icons.arrow_forward_rounded,
-                label: lang.getText(
-                  'Continue with 2 crops',
-                  '2 पिकांसह पुढे चला',
-                ),
+                label: selectedIndexes.isEmpty
+                    ? lang.getText('Continue', 'पुढे चला')
+                    : selectedIndexes.length == 1
+                        ? lang.getText(
+                            'Continue with 1 crop',
+                            '१ पिकासह पुढे चला',
+                          )
+                        : lang.getText(
+                            'Continue with ${selectedIndexes.length} crops',
+                            '${selectedIndexes.length} पिकांसह पुढे चला',
+                          ),
               ),
             ),
           ],

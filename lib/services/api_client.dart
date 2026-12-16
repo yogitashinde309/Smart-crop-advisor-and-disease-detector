@@ -425,6 +425,19 @@ class ApiClient {
     if (lower.contains('could not generate crop recommendations')) {
       return 'पीक शिफारस तयार करता आली नाही. कृपया पुन्हा प्रयत्न करा.';
     }
+    if (lower.contains('select 1 to 3 crops with matching land allocations') ||
+        lower.contains('exactly two crops and two allocations are required')) {
+      return 'कृपया १ ते ३ पिके आणि प्रत्येकासाठी योग्य जमिनीचे क्षेत्र निवडा.';
+    }
+    if (lower.contains('allocated land exceeds total land')) {
+      return 'वाटप केलेली जमीन उपलब्ध एकूण जमिनीपेक्षा जास्त आहे.';
+    }
+    if (lower.contains('invalid land allocation values')) {
+      return 'जमीन वाटपाची मूल्ये अवैध आहेत. कृपया तपासा.';
+    }
+    if (lower.contains('could not save crop plan')) {
+      return 'पीक योजना जतन करता आली नाही. कृपया पुन्हा प्रयत्न करा.';
+    }
     return detail;
   }
 

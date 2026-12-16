@@ -3278,10 +3278,15 @@ def save_crop_plan(data: dict):
 
     get_farmer(user_id)
 
-    if len(selected_crops) != 2 or len(allocations) != 2:
+    if (
+        not isinstance(selected_crops, list)
+        or not isinstance(allocations, list)
+        or not (1 <= len(selected_crops) <= 3)
+        or len(allocations) != len(selected_crops)
+    ):
         raise HTTPException(
             status_code=422,
-            detail="Exactly two crops and two allocations are required"
+            detail="Select 1 to 3 crops with matching land allocations"
         )
 
     try:

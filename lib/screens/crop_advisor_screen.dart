@@ -56,8 +56,8 @@ class CropAdvisorScreen extends StatelessWidget {
         Icons.eco_outlined,
         lang.getText('Top 3 Crops & Land Plan', 'टॉप 3 पिके आणि जमीन वाटप'),
         lang.getText(
-          'Compare top crops, see reasons, and select 2 crops.',
-          'शिफारस केलेली पिके तपासा आणि त्यातील 2 पिके निवडा.',
+          'Compare top crops, see reasons, and select 1 to 3 crops.',
+          'शिफारस केलेली पिके तपासा आणि त्यातील १ ते ३ पिके निवडा.',
         ),
       ),
     ];

@@ -14,11 +14,13 @@ import '../widgets/language_switch.dart';
 class CropGuidanceScreen extends StatefulWidget {
   final LanguageManager languageManager;
   final String userId;
+  final http.Client? httpClient;
 
   const CropGuidanceScreen({
     super.key,
     required this.languageManager,
     required this.userId,
+    this.httpClient,
   });
 
   @override
@@ -47,9 +49,18 @@ class _CropGuidanceScreenState extends State<CropGuidanceScreen> {
     });
 
     try {
-      final response = await http
-          .get(ApiConfig.uri('/crop-plans/${widget.userId}'))
-          .timeout(const Duration(seconds: 20));
+      final client = widget.httpClient ?? http.Client();
+      final ownsClient = widget.httpClient == null;
+      late final http.Response response;
+      try {
+        response = await client
+            .get(ApiConfig.uri('/crop-plans/${widget.userId}'))
+            .timeout(const Duration(seconds: 20));
+      } finally {
+        if (ownsClient) {
+          client.close();
+        }
+      }
 
       final decoded = jsonDecode(response.body);
 
@@ -106,8 +117,8 @@ class _CropGuidanceScreenState extends State<CropGuidanceScreen> {
                 : plan == null
                     ? _messageView(
                         lang.getText(
-                          'No saved crop plan found. Select two crops in Crop Advisor first.',
-                          'पीक योजना सेव्ह केलेली नाही. आधी पीक सल्लागारमध्ये दोन पिके निवडा.',
+                          'No saved crop plan found. Select 1 to 3 crops in Crop Advisor first.',
+                          'पीक योजना सेव्ह केलेली नाही. आधी पीक सल्लागारमध्ये १ ते ३ पिके निवडा.',
                         ),
                         lang,
                       )
@@ -510,13 +521,18 @@ class _CropSelectorCard extends StatelessWidget {
                         ? AppColors.primaryMedium
                         : AppColors.textSecondary,
                   ),
-                  const Spacer(),
-                  Text(
-                    areaText,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: AppColors.textSecondary,
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      areaText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.end,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textSecondary,
+                      ),
                     ),
                   ),
                 ],

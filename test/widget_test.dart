@@ -13,13 +13,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smart_crop_advisor/config/api_config.dart';
 import 'package:smart_crop_advisor/language_manager.dart';
 import 'package:smart_crop_advisor/main.dart';
+import 'package:smart_crop_advisor/screens/crop_guidance_screen.dart';
 import 'package:smart_crop_advisor/screens/daily_farming_guide_screen.dart';
 import 'package:smart_crop_advisor/screens/disease_detection_screen.dart';
 import 'package:smart_crop_advisor/screens/disease_result_screen.dart';
 import 'package:smart_crop_advisor/screens/home_screen.dart';
+import 'package:smart_crop_advisor/screens/land_allocation_screen.dart';
 import 'package:smart_crop_advisor/screens/login_screen.dart';
 import 'package:smart_crop_advisor/screens/recommendation_screen.dart';
 import 'package:smart_crop_advisor/screens/register_screen.dart';
+import 'package:smart_crop_advisor/screens/select_crops_screen.dart';
 import 'package:smart_crop_advisor/screens/soil_report_screen.dart';
 import 'package:smart_crop_advisor/screens/splash_screen.dart';
 import 'package:smart_crop_advisor/services/api_client.dart';
@@ -1240,4 +1243,262 @@ void main() {
         );
       },
     );
+
+  testWidgets(
+    'RegisterScreen shows success message, navigates to LoginScreen, and does not auto-login',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final lang = LanguageManager();
+      addTearDown(lang.dispose);
+
+      final mockClient = MockClient((request) async {
+        return http.Response(
+          jsonEncode({'success': true, 'userId': 'new-farmer-1'}),
+          200,
+        );
+      });
+
+      await tester.pumpWidget(
+        LanguageScope(
+          languageManager: lang,
+          child: AnimatedBuilder(
+            animation: lang,
+            builder: (context, _) => MaterialApp(
+              theme: AppTheme.lightTheme,
+              home: RegisterScreen(
+                languageManager: lang,
+                httpClient: mockClient,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.enterText(find.byType(TextFormField).at(0), 'Suresh Shinde');
+      await tester.enterText(find.byType(TextFormField).at(1), '9876543210');
+      await tester.enterText(
+        find.byType(TextFormField).at(2),
+        'suresh@example.com',
+      );
+      await tester.enterText(find.byType(TextFormField).at(3), 'password123');
+
+      await tester.ensureVisible(find.byType(AppPrimaryButton));
+      await tester.tap(find.byType(AppPrimaryButton));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(LoginScreen), findsOneWidget);
+      expect(find.byType(HomeScreen), findsNothing);
+      expect(
+        find.text('Registration successful! Please log in to continue.'),
+        findsOneWidget,
+      );
+      expect(await AppPreferences.loadSession(), isNull);
+    },
+  );
+
+  testWidgets(
+    'SelectCropsScreen allows 1 to 3 crops and validates minimum 1 crop selection',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final lang = LanguageManager();
+      addTearDown(lang.dispose);
+
+      final top3 = <Map<String, dynamic>>[
+        {'crop': 'rice', 'probability': 85},
+        {'crop': 'wheat', 'probability': 78},
+        {'crop': 'cotton', 'probability': 64},
+      ];
+
+      List<Map<String, dynamic>>? poppedResult;
+
+      Future<void> pumpHostAndOpenSelect(WidgetTester tester) async {
+        poppedResult = null;
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(
+          LanguageScope(
+            languageManager: lang,
+            child: MaterialApp(
+              theme: AppTheme.lightTheme,
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: Center(
+                    child: ElevatedButton(
+                      onPressed: () async {
+                        poppedResult =
+                            await Navigator.push<List<Map<String, dynamic>>>(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => SelectCropsScreen(
+                              languageManager: lang,
+                              recommendations: top3,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('Open'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+      }
+
+      await pumpHostAndOpenSelect(tester);
+
+      // 0 selected -> shows validation message when tapping Continue
+      await tester.tap(find.text('Continue'));
+      await tester.pump();
+      expect(
+        find.text('Please select at least 1 crop to continue.'),
+        findsOneWidget,
+      );
+      expect(find.byType(SelectCropsScreen), findsOneWidget);
+
+      // Select 1 crop -> returns only that 1 crop
+      await tester.tap(find.text('Rice'));
+      await tester.pump();
+      expect(find.text('Selected: 1/3'), findsOneWidget);
+      await tester.tap(find.text('Continue with 1 crop'));
+      await tester.pumpAndSettle();
+      expect(poppedResult?.length, 1);
+      expect(poppedResult?.first['crop'], 'rice');
+
+      // Select all 3 crops -> returns all 3 crops
+      await pumpHostAndOpenSelect(tester);
+      await tester.tap(find.text('Rice'));
+      await tester.tap(find.text('Wheat'));
+      await tester.tap(find.text('Cotton'));
+      await tester.pump();
+      expect(find.text('Selected: 3/3'), findsOneWidget);
+      await tester.tap(find.text('Continue with 3 crops'));
+      await tester.pumpAndSettle();
+      expect(poppedResult?.length, 3);
+    },
+  );
+
+  testWidgets(
+    'LandAllocationScreen and CropGuidanceScreen support 1, 2, and 3 crops dynamically without unselected crops',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final lang = LanguageManager();
+      addTearDown(lang.dispose);
+
+      final allCrops = <Map<String, dynamic>>[
+        {'crop': 'rice', 'probability': 85},
+        {'crop': 'wheat', 'probability': 78},
+        {'crop': 'cotton', 'probability': 64},
+      ];
+      final displayNames = ['Rice', 'Wheat', 'Cotton'];
+
+      for (final count in [1, 2, 3]) {
+        Map<String, dynamic>? savedBody;
+        Map<String, dynamic>? poppedPlan;
+        final selected = allCrops.take(count).toList();
+        final mockClient = MockClient((request) async {
+          savedBody = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response(jsonEncode({'success': true}), 200);
+        });
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(
+          LanguageScope(
+            languageManager: lang,
+            child: MaterialApp(
+              theme: AppTheme.lightTheme,
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: Center(
+                    child: ElevatedButton(
+                      onPressed: () async {
+                        poppedPlan =
+                            await Navigator.push<Map<String, dynamic>>(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => LandAllocationScreen(
+                              languageManager: lang,
+                              selectedCrops: selected,
+                              totalLand: 6.0,
+                              userId: 'farmer_1',
+                              httpClient: mockClient,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('OpenAllocation'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('OpenAllocation'));
+        await tester.pumpAndSettle();
+
+        for (var i = 0; i < 3; i++) {
+          expect(
+            find.text(displayNames[i]),
+            i < count ? findsOneWidget : findsNothing,
+          );
+          if (i < count) {
+            await tester.enterText(find.byType(TextField).at(i), '1.5');
+          }
+        }
+        await tester.pump();
+        final expectedRemaining = (6.0 - 1.5 * count).toStringAsFixed(2);
+        expect(
+          find.text('Remaining unallocated: $expectedRemaining acre'),
+          findsOneWidget,
+        );
+
+        await tester.ensureVisible(find.byType(AppPrimaryButton));
+        await tester.tap(find.byType(AppPrimaryButton));
+        await tester.pumpAndSettle();
+
+        final sentAllocations = savedBody?['allocations'] as List<dynamic>?;
+        expect(sentAllocations?.length, count);
+        expect((poppedPlan?['allocations'] as List<dynamic>?)?.length, count);
+      }
+
+      // Verify CropGuidanceScreen for 1 selected crop does not render unselected crops
+      final guidanceClient = MockClient((request) async {
+        return http.Response(
+          jsonEncode({
+            'success': true,
+            'plan': {
+              'totalLand': 4.0,
+              'allocations': [
+                {'crop': 'rice', 'landArea': 2.5},
+              ],
+            },
+          }),
+          200,
+        );
+      });
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(
+        LanguageScope(
+          languageManager: lang,
+          child: MaterialApp(
+            theme: AppTheme.lightTheme,
+            home: CropGuidanceScreen(
+              languageManager: lang,
+              userId: 'farmer_1',
+              httpClient: guidanceClient,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Rice'), findsOneWidget);
+      expect(find.text('Wheat'), findsNothing);
+      expect(find.text('Cotton'), findsNothing);
+    },
+  );
 }

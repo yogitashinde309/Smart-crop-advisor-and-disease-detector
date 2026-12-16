@@ -87,8 +87,8 @@ class MyFarmingScreen extends StatelessWidget {
             tone: BannerTone.info,
             icon: Icons.tips_and_updates_outlined,
             message: lang.getText(
-              'Tip: Save your 2-crop plan in Crop Advisor first so your selected crops appear in Crop Guidance.',
-              'टीप: पीक मार्गदर्शनामध्ये तुमची 2 पिके दिसण्यासाठी आधी पीक सल्लागारमधून पीक योजना सेव्ह करा.',
+              'Tip: Save your crop plan (1–3 crops) in Crop Advisor first so your selected crops appear in Crop Guidance.',
+              'टीप: पीक मार्गदर्शनामध्ये तुमची निवडलेली पिके दिसण्यासाठी आधी पीक सल्लागारमधून पीक योजना सेव्ह करा.',
             ),
           ),
         ],
